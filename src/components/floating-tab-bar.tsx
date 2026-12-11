@@ -72,6 +72,8 @@ export function FloatingTabBar({ state, descriptors, navigation }: BottomTabBarP
                 <Text
                   style={[styles.label, focused && styles.labelActive]}
                   numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.85}
                   maxFontSizeMultiplier={1}
                   allowFontScaling={false}>
                   {visual.label}
