@@ -147,6 +147,11 @@ object AiVisualScanner {
    * means the full screen, which keeps the classic three-tile crop.
    */
   @Volatile private var activeBounds: Rect? = null
+  /**
+   * True when the service already knows the display is shared (a split-screen divider) or the
+   * watched window is a floating one. A block then also closes the window itself.
+   */
+  @Volatile private var multiWindowLayout = false
 
   @Volatile private var lastCaptureAt = 0L
   /**
@@ -279,7 +284,8 @@ object AiVisualScanner {
     service: AccessibilityService,
     packageName: String,
     domain: String? = null,
-    windowBounds: Rect? = null
+    windowBounds: Rect? = null,
+    floatingLayout: Boolean = false
   ) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
       recordError("Screenshots need Android 11 or newer")
@@ -291,6 +297,7 @@ object AiVisualScanner {
       // Same window target: only its rectangle can have changed (a dragged floating
       // window). No restart, so the cascade never loses its frame history.
       activeBounds = windowBounds?.let { Rect(it) }
+      multiWindowLayout = floatingLayout
       return
     }
 
@@ -298,6 +305,7 @@ object AiVisualScanner {
     activePackage = packageName
     activeDomain = domain
     activeBounds = windowBounds?.let { Rect(it) }
+    multiWindowLayout = floatingLayout
     // A website block names the site (`• AI • TELEGRAM.ORG`); an app block names the app.
     appLabel = domain?.uppercase() ?: appLabelFor(service.applicationContext, packageName)
     // A frame from an earlier loop (or one the watchdog abandoned) must never block the
@@ -328,6 +336,7 @@ object AiVisualScanner {
     activePackage = null
     activeDomain = null
     activeBounds = null
+    multiWindowLayout = false
     consecutivePositiveFrames = 0
     if (!lastVerdict.startsWith("blocked") && lastVerdict != "idle") lastVerdict = "stopped"
   }
@@ -1345,6 +1354,9 @@ object AiVisualScanner {
     val service = activeService ?: return
     val context = service.applicationContext
     val domain = activeDomain
+    // A split-screen divider or a floating window is a multi-window block even when the
+    // window happens to be large enough for the full-screen crop plan.
+    val multiWindowBlock = multiWindow || multiWindowLayout
     // A browser block names the website (`• AI • TELEGRAM.ORG`), an app block the app.
     val label = appLabel ?: domain?.uppercase() ?: appLabelFor(context, pkg)
     // Stop before the overlay exists so the covered screen is never classified again.
@@ -1353,7 +1365,7 @@ object AiVisualScanner {
       context,
       "$pkg:ai-screenshot${domain?.let { ":$it" } ?: ""}",
       label,
-      multiWindow
+      multiWindowBlock
     )
   }
 

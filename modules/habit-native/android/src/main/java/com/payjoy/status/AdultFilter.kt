@@ -1,5 +1,6 @@
 package com.payjoy.status
 
+import android.util.LruCache
 import java.net.URLDecoder
 
 /**
@@ -14,6 +15,37 @@ import java.net.URLDecoder
  */
 object AdultFilter {
   @Volatile private var domains: Set<String> = emptySet()
+
+  /**
+   * Chromium prepends a Left-to-Right mark to URL bar text on RTL-capable builds. It is not
+   * part of the address and would hide the host from an anchored match.
+   */
+  private const val LEFT_TO_RIGHT_MARK = "\u200E"
+
+  /** Marker of [HabitGuard.SAFE_REDIRECT_URL]; a tab sent there is already safe. */
+  private const val SAFE_REDIRECT_MARKER = "sfb=blk"
+
+  /**
+   * The address the URL bar is showing, anchored at the start of the text and requiring a
+   * real TLD. A bare word, a search query or a sentence never matches, which is what keeps
+   * typing in the address bar harmless.
+   */
+  private val URL_EXTRACT_REGEX = Regex(
+    "^\\u200E?(?:https?://)?((?:[\\p{L}\\p{N}_-]+\\.)+\\p{L}[\\p{L}\\p{N}-]+(?::\\d+)?)(?:[/?#]|$)"
+  )
+
+  /** Mobile prefixes that address the same site as the bare host. */
+  private val MOBILE_PREFIXES = listOf("www.", "m.", "mobile.")
+
+  /**
+   * Every distinct URL bar text is normalized once. The accessibility service sees the same
+   * string on event after event (180 ms apart), so re-running the regexes on it every time
+   * is pure waste. `""` is the sentinel for "no host in this text", because LruCache cannot
+   * hold null values.
+   */
+  private val hostCache = LruCache<String, String>(HOST_CACHE_SIZE)
+
+  private const val HOST_CACHE_SIZE = 128
 
   /** Root-domain aliases of the same service, so a watched site covers its short links. */
   private val DOMAIN_ALIASES = mapOf(
@@ -92,8 +124,15 @@ object AdultFilter {
    * `web.telegram.org`.
    */
   fun navigatedHost(value: String): String? {
-    val text = value.trim()
-    if (text.isEmpty() || text.any { it.isWhitespace() }) return null
+    val text = value.trim().replace(LEFT_TO_RIGHT_MARK, "")
+    if (text.isEmpty()) return null
+    // A URL bar also shows the running search query while the user types ("xhamster 2025
+    // most viewed video"), so anything holding whitespace is a query rather than a
+    // navigation target and can never block.
+    if (text.any { it.isWhitespace() }) return null
+    // Habit's own safe redirect page must never be read as a navigation target, otherwise a
+    // redirected tab would keep re-triggering the block it just escaped.
+    if (text.contains(SAFE_REDIRECT_MARKER)) return null
     return hostOf(text)
   }
 
@@ -104,9 +143,38 @@ object AdultFilter {
   fun hostOf(value: String): String? {
     val text = value.trim()
     if (text.isEmpty()) return null
-    val lowered = if (text.contains('%')) decodeSafe(text).lowercase() else text.lowercase()
-    val match = hostRegex.find(lowered) ?: return null
-    return match.groupValues[1].trimEnd('.')
+    hostCache.get(text)?.let { return it.ifEmpty { null } }
+    val lowered = (if (text.contains('%')) decodeSafe(text) else text)
+      .replace(LEFT_TO_RIGHT_MARK, "")
+      .lowercase()
+    val host = extractHost(lowered)
+    hostCache.put(text, host ?: "")
+    return host
+  }
+
+  /**
+   * Host of [lowered], anchored at the start of the text first and only then by a loose
+   * search. The anchored pass is what keeps a sentence ("Turn on Incognito mode") from
+   * yielding a host; the loose pass keeps vendor URL bar wrappers working, exactly as the
+   * filter behaved before the anchored pattern existed.
+   */
+  private fun extractHost(lowered: String): String? {
+    val match = URL_EXTRACT_REGEX.find(lowered) ?: hostRegex.find(lowered) ?: return null
+    return stripMobilePrefix(match.groupValues[1].trimEnd('.'))
+  }
+
+  /** `www.` / `m.` / `mobile.` all address the same site as the bare host. */
+  private fun stripMobilePrefix(host: String): String {
+    var value = host
+    // One pass is enough: "m.m.example.com" is not a real pattern, and a loop could hide
+    // a host that genuinely starts with "m.".
+    for (prefix in MOBILE_PREFIXES) {
+      if (value.startsWith(prefix) && value.length > prefix.length) {
+        value = value.substring(prefix.length)
+        break
+      }
+    }
+    return value
   }
 
   private fun isBlockedHost(host: String, set: Set<String>): Boolean {

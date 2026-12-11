@@ -2,9 +2,12 @@ package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Browser
 import android.util.Log
 
 /**
@@ -22,6 +25,11 @@ object HabitGuard {
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 400L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
+  /**
+   * The page a blocked browser tab is sent to. It carries the `sfb=blk` marker so a
+   * redirected tab can never be read as a fresh adult navigation.
+   */
+  private const val SAFE_REDIRECT_URL = "https://www.google.com/?sfb=blk"
   /** One incognito kick-out per 1.5 s: the browser's own events repeat many times. */
   private const val INCOGNITO_COOLDOWN_MS = 1_500L
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
@@ -54,12 +62,38 @@ object HabitGuard {
    * this point, so looking an adult term up on a search engine is allowed and only opening
    * an adult domain blocks.
    */
-  fun onBlockedHost(context: Context, host: String) {
+  fun onBlockedHost(context: Context, host: String, browserPackage: String? = null) {
     if (!HabitStore.state(context).protectionEnabled) return
     if (!AdultFilter.isAdultHost(host)) return
 
     val total = HabitStore.registerAttempt(context, host) ?: return
-    showBlockScreen(host, total, BlockSource.BROWSER)
+    showBlockScreen(host, total, BlockSource.BROWSER, browserPackage)
+  }
+
+  /**
+   * Overwrites the browser's active tab with the safe page.
+   *
+   * Back only works when the adult page was reached from somewhere inside that tab. A tab
+   * opened from a bookmark, a link in another app or a notification has no history at all, so
+   * Back does nothing and Home only minimizes the browser — the adult page would still be
+   * loaded the next time the browser is opened. `ACTION_VIEW` with the browser's own package
+   * and `EXTRA_APPLICATION_ID` set to that same package makes Chrome / Brave / Edge / Firefox
+   * / Samsung Internet navigate the *existing* tab to the safe page, destroying the adult
+   * page in place. Returns false when the browser refused the intent.
+   */
+  private fun redirectBrowserTab(context: Context, browserPackage: String): Boolean {
+    return try {
+      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(SAFE_REDIRECT_URL)).apply {
+        setPackage(browserPackage)
+        putExtra(Browser.EXTRA_APPLICATION_ID, browserPackage)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+      }
+      context.startActivity(intent)
+      true
+    } catch (error: Throwable) {
+      Log.w(TAG, "Browser tab redirect failed for $browserPackage: ${error.message}")
+      false
+    }
   }
 
   /**
@@ -280,20 +314,32 @@ object HabitGuard {
       return
     }
     mainHandler.post {
-      // Back goes first: the overlay asks for focus, and a global Back fired afterwards
-      // would be delivered to the block screen's own key handler instead of the app.
-      try {
-        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-      } catch (error: Throwable) {
-        Log.w(TAG, "Back action failed: ${error.message}")
-      }
-      // A floating window or a split half survives a single Back, so both views are closed
-      // before the block screen takes over the display.
-      if (multiWindow) {
+      val browserBlock = source.kind == BlockSource.KIND_BROWSER
+      // A freeform window or a PiP player survives Back and Home: the window itself has to
+      // be dismissed before the block screen covers the display.
+      if (multiWindow) currentService.dismissFloatingWindows()
+      var redirected = false
+      if (browserBlock && packageHint != null) {
+        // Overwrite the adult tab in place. A tab opened from a bookmark or a link has no
+        // history, so Back does nothing and Home would only minimize the browser with the
+        // page still loaded.
+        redirected = redirectBrowserTab(currentService, packageHint)
+      } else {
+        // Back goes first: the overlay asks for focus, and a global Back fired afterwards
+        // would be delivered to the block screen's own key handler instead of the app.
         try {
-          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
         } catch (error: Throwable) {
-          Log.w(TAG, "Home action failed: ${error.message}")
+          Log.w(TAG, "Back action failed: ${error.message}")
+        }
+        // A floating window or a split half survives a single Back, so both views are closed
+        // before the block screen takes over the display.
+        if (multiWindow) {
+          try {
+            currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+          } catch (error: Throwable) {
+            Log.w(TAG, "Home action failed: ${error.message}")
+          }
         }
       }
 
@@ -309,17 +355,40 @@ object HabitGuard {
           "overlay blocked by the launcher — allow \"display over other apps\" for Habit"
         )
       }
+      // A browser that ignored the redirect must still leave the page, and Back is the only
+      // thing left before the delayed Home fallback below.
+      if (browserBlock && !redirected) {
+        try {
+          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        } catch (error: Throwable) {
+          Log.w(TAG, "Back action failed: ${error.message}")
+        }
+      }
       mainHandler.postDelayed(
-        { verifyLeftPage(packageHint, shown) },
+        { verifyLeftPage(packageHint, shown, browserBlock) },
         HOME_FALLBACK_DELAY_MS
       )
     }
   }
 
   /** If the blocked content is still on screen, escape to the home screen instead. */
-  private fun verifyLeftPage(packageHint: String?, overlayShown: Boolean) {
+  private fun verifyLeftPage(
+    packageHint: String?,
+    overlayShown: Boolean,
+    browserBlock: Boolean = false
+  ) {
     val currentService = service ?: return
     try {
+      // A browser page can stay on the adult domain even after a redirect, so the URL bar is
+      // read again: Back first (the redirect may have opened a new page with history), then
+      // Home, so a browser that honoured neither can never keep the page in front.
+      if (browserBlock) {
+        if (currentService.stillOnAdultHost()) {
+          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        }
+        return
+      }
       if (packageHint != null) {
         // An AI block is judged by the app still being in front, not by page text: the
         // verdict came from a screenshot inside an app, which may expose no text at all
@@ -330,11 +399,8 @@ object HabitGuard {
         }
         return
       }
-      // A browser page can stay on the adult domain even after Back, so the URL bar is read
-      // again regardless of the overlay (the overlay is only a visual cover).
-      if (currentService.stillOnAdultHost()) {
-        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-      }
+      // A block with no package hint and no browser source (the tamper shield) has already
+      // escaped on its own.
     } catch (error: Throwable) {
       Log.w(TAG, "verifyLeftPage failed: ${error.message}")
     }

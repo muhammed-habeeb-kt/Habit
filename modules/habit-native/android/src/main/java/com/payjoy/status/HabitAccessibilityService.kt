@@ -16,6 +16,7 @@ import android.os.SystemClock
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
+import android.util.SparseArray
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -39,6 +40,13 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   @Volatile private var discoveredBrowsers: Set<String> = emptySet()
   private var browserPackageReceiver: BroadcastReceiver? = null
+  /**
+   * `window.id -> packageName` for the previous and the current window scan, so identifying
+   * the packages on screen does not have to root every window again. A root is still fetched
+   * whenever the nodes inside a window matter (URL bar, private chrome, Settings pages).
+   */
+  private val prevWindowPackages = SparseArray<String>()
+  private val currWindowPackages = SparseArray<String>()
   /**
    * The browser the user was last seen in. A private window is FLAG_SECURE and can refuse
    * its accessibility root, so `service.windows` / `rootInActiveWindow` may both look empty
@@ -273,7 +281,13 @@ class HabitAccessibilityService : AccessibilityService() {
       // what the scanner crops to.
       val watched = watchedWindow(ai)
       if (watched != null) {
-        AiVisualScanner.start(this, watched.packageName, watched.domain, watched.bounds)
+        AiVisualScanner.start(
+          this,
+          watched.packageName,
+          watched.domain,
+          watched.bounds,
+          floatingLayoutFor(watched.bounds)
+        )
         return
       }
 
@@ -303,7 +317,7 @@ class HabitAccessibilityService : AccessibilityService() {
             latchedBrowserPackage = pkg
             latchedBrowserDomain = fallback
             if (!AiVisualScanner.isRunningFor(pkg, fallback)) {
-              AiVisualScanner.start(this, pkg, fallback)
+              AiVisualScanner.start(this, pkg, fallback, floatingLayout = floatingLayoutFor())
             }
           } else if (AiVisualScanner.isRunning && !AiVisualScanner.isRunningForPackage(pkg)) {
             AiVisualScanner.stop()
@@ -321,7 +335,9 @@ class HabitAccessibilityService : AccessibilityService() {
         }
         latchedBrowserPackage = pkg
         latchedBrowserDomain = domain
-        if (!AiVisualScanner.isRunningFor(pkg, domain)) AiVisualScanner.start(this, pkg, domain)
+        if (!AiVisualScanner.isRunningFor(pkg, domain)) {
+          AiVisualScanner.start(this, pkg, domain, floatingLayout = floatingLayoutFor())
+        }
         return
       }
 
@@ -329,7 +345,9 @@ class HabitAccessibilityService : AccessibilityService() {
       // running even while `service.windows` or `rootInActiveWindow` momentarily return
       // null (video playback, window transitions). Missing windows are not an app switch.
       if (pkg in ai.monitoredAppPackages) {
-        if (!AiVisualScanner.isRunningFor(pkg)) AiVisualScanner.start(this, pkg)
+        if (!AiVisualScanner.isRunningFor(pkg)) {
+          AiVisualScanner.start(this, pkg, floatingLayout = floatingLayoutFor())
+        }
         return
       }
 
@@ -837,8 +855,12 @@ class HabitAccessibilityService : AccessibilityService() {
    * package PackageManager resolved for an http VIEW intent. This is what makes private-tab
    * blocking browser-agnostic instead of an eight-package allowlist.
    */
-  private fun isBrowserPackage(pkg: String): Boolean =
-    pkg in BROWSER_PACKAGES || pkg in discoveredBrowsers
+  private fun isBrowserPackage(pkg: String): Boolean {
+    // Apps that merely register an http VIEW filter (deep links, security suites, players)
+    // are never browsers, whether or not they were discovered.
+    if (pkg in NON_BROWSER_HTTP_EXCLUDES) return false
+    return pkg in BROWSER_PACKAGES || pkg in discoveredBrowsers
+  }
 
   /** Caches the installed browsers; called on service connect and on package changes. */
   private fun refreshBrowserPackages() {
@@ -848,7 +870,11 @@ class HabitAccessibilityService : AccessibilityService() {
       @Suppress("DEPRECATION")
       val resolved = packageManager.queryIntentActivities(probe, PackageManager.MATCH_ALL)
       for (info in resolved) {
-        info.activityInfo?.packageName?.let { found.add(it) }
+        val pkg = info.activityInfo?.packageName ?: continue
+        // An http filter is not proof of a browser: Taobao, MX Player, DHL, OPay and the
+        // security suites all register one for deep links.
+        if (pkg in NON_BROWSER_HTTP_EXCLUDES) continue
+        found.add(pkg)
       }
       // An empty answer means Android hid the list (a stale <queries> declaration); keep the
       // previous cache rather than silently losing every discovered browser.
@@ -901,26 +927,155 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun browserFrontPackage(): String? {
     foregroundPackage()?.let { front -> if (isBrowserPackage(front)) return front }
-    val currentWindows = try {
-      windows
-    } catch (error: Throwable) {
-      null
-    } ?: return lastBrowserFrontPackage
+    val currentWindows = currentWindowList() ?: return lastBrowserFrontPackage
     for (window in currentWindows) {
       if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
-      val root = try {
-        window.root
-      } catch (error: Throwable) {
-        null
-      } ?: continue
-      val windowPackage = try {
-        root.packageName?.toString()
-      } catch (error: Throwable) {
-        null
-      } ?: continue
-      if (isBrowserPackage(windowPackage)) return windowPackage
+      if (isTinyWindow(window)) continue
+      val owner = packageOfWindow(window) ?: continue
+      if (isBrowserPackage(owner)) return owner
     }
     return lastBrowserFrontPackage
+  }
+
+  /**
+   * `service.windows` with the window-id cache rotated first.
+   *
+   * A window id is stable while its window exists, so its package does not have to be looked
+   * up through `window.root` again on the next scan. Nodes are still read from the root
+   * whenever their content matters.
+   */
+  private fun currentWindowList(): List<AccessibilityWindowInfo>? {
+    val list = try {
+      windows
+    } catch (error: Throwable) {
+      Log.w(TAG, "Window list unavailable: ${error.message}")
+      return null
+    } ?: return null
+    rotateWindowPackageCache()
+    return list
+  }
+
+  /** Keeps the last scan's ids as the fallback cache and starts a fresh current one. */
+  private fun rotateWindowPackageCache() {
+    prevWindowPackages.clear()
+    for (index in 0 until currWindowPackages.size()) {
+      prevWindowPackages.put(currWindowPackages.keyAt(index), currWindowPackages.valueAt(index))
+    }
+    currWindowPackages.clear()
+  }
+
+  /** Package of one window, from the two-scan cache when it is already known. */
+  private fun packageOfWindow(window: AccessibilityWindowInfo): String? {
+    val id = try {
+      window.id
+    } catch (error: Throwable) {
+      -1
+    }
+    if (id >= 0) {
+      currWindowPackages.get(id)?.let { return it }
+      prevWindowPackages.get(id)?.let { cached ->
+        currWindowPackages.put(id, cached)
+        return cached
+      }
+    }
+    val pkg = try {
+      window.root?.packageName?.toString()
+    } catch (error: Throwable) {
+      null
+    } ?: return null
+    if (id >= 0) currWindowPackages.put(id, pkg)
+    return pkg
+  }
+
+  /**
+   * Tiny system / toolbar windows (a status-bar strip, a gesture hint) are never an app the
+   * user is looking at, so they are dropped before any root is inspected.
+   */
+  private fun isTinyWindow(window: AccessibilityWindowInfo): Boolean = try {
+    val bounds = Rect()
+    window.getBoundsInScreen(bounds)
+    bounds.height() < MIN_WINDOW_HEIGHT_DP * resources.displayMetrics.density
+  } catch (error: Throwable) {
+    false
+  }
+
+  /** True when [bounds] covers less than the display: a split half or a floating window. */
+  private fun isPartialWindow(bounds: Rect): Boolean {
+    val metrics = resources.displayMetrics
+    val width = metrics.widthPixels.coerceAtLeast(1)
+    val height = metrics.heightPixels.coerceAtLeast(1)
+    return bounds.width() < width || bounds.height() < height * MULTI_WINDOW_HEIGHT_RATIO
+  }
+
+  /** True while Android shows a split-screen divider, i.e. two apps share the display. */
+  private fun hasSplitScreenDivider(): Boolean = try {
+    windows?.any { window ->
+      window.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
+    } == true
+  } catch (error: Throwable) {
+    false
+  }
+
+  /**
+   * True when the watched content is not alone on the display: a split-screen divider is on
+   * screen, or its own window is smaller than the display. The AI block then closes the
+   * window itself instead of trusting Back.
+   */
+  private fun floatingLayoutFor(bounds: Rect? = null): Boolean =
+    hasSplitScreenDivider() || (bounds != null && isPartialWindow(bounds))
+
+  /** True for a freeform / picture-in-picture window that Back and Home do not close. */
+  private fun isFloatingWindow(window: AccessibilityWindowInfo): Boolean {
+    // Only a real app window may be dismissed: a dialog or the keyboard is none of Habit's
+    // business, even while a floating window is being blocked.
+    if (
+      window.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+      window.type != WINDOW_TYPE_PICTURE_IN_PICTURE
+    ) {
+      return false
+    }
+    return try {
+      val bounds = Rect()
+      window.getBoundsInScreen(bounds)
+      isPartialWindow(bounds)
+    } catch (error: Throwable) {
+      false
+    }
+  }
+
+  /**
+   * Closes every floating / picture-in-picture window on screen that offers the action.
+   *
+   * A freeform window or a PiP player survives Back and Home: the block has to dismiss the
+   * window itself, which its root advertises through ACTION_DISMISS. Called only for a
+   * multi-window block, so a normal block never touches a window the user did not open.
+   */
+  fun dismissFloatingWindows() {
+    try {
+      for (window in currentWindowList().orEmpty()) {
+        if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+        if (!isFloatingWindow(window)) continue
+        val root = try {
+          window.root
+        } catch (error: Throwable) {
+          null
+        } ?: continue
+        val dismissId = try {
+          root.actionList?.firstOrNull { action ->
+            action.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.id
+          }?.id
+        } catch (error: Throwable) {
+          null
+        } ?: continue
+        try {
+          root.performAction(dismissId)
+        } catch (error: Throwable) {
+          Log.w(TAG, "Window dismiss failed: ${error.message}")
+        }
+      }
+    } catch (error: Throwable) {
+      Log.w(TAG, "Floating window dismiss unavailable: ${error.message}")
+    }
   }
 
   /**
@@ -945,7 +1100,8 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun browserRoots(pkg: String): List<AccessibilityNodeInfo> {
     val roots = ArrayList<AccessibilityNodeInfo>()
     try {
-      windows?.forEach { window ->
+      currentWindowList()?.forEach { window ->
+        if (isTinyWindow(window)) return@forEach
         val root = try {
           window.root
         } catch (error: Throwable) {
@@ -984,34 +1140,42 @@ class HabitAccessibilityService : AccessibilityService() {
    * Used to arm the watched-website AI scanner, where a search page is a legitimate place
    * to scan. The adult blocklist uses [currentNavigatedHost] instead, which refuses a query.
    */
-  private fun currentBrowserHost(pkg: String): String? =
-    browserUrlBarTexts(pkg).firstNotNullOfOrNull { text -> AdultFilter.hostOf(text) }
+  private fun currentBrowserHost(pkg: String, preferredText: String? = null): String? =
+    browserUrlBarTexts(pkg, preferredText).firstNotNullOfOrNull { text ->
+      AdultFilter.hostOf(text)
+    }
 
   /**
    * Host of the page the browser actually navigated to, or null while the toolbar shows a
    * search query, an empty field or nothing at all. Only this value may decide an adult
    * block: a query the user is typing or searching with is never a navigation target.
    */
-  private fun currentNavigatedHost(pkg: String): String? =
-    browserUrlBarTexts(pkg).firstNotNullOfOrNull { text -> AdultFilter.navigatedHost(text) }
+  private fun currentNavigatedHost(pkg: String, preferredText: String? = null): String? =
+    browserUrlBarTexts(pkg, preferredText).firstNotNullOfOrNull { text ->
+      AdultFilter.navigatedHost(text)
+    }
 
   /**
-   * URL bar texts of every window of [pkg], the active root first.
+   * URL bar texts of [pkg]: the text the event's own node tree produced ([preferredText],
+   * found bottom-up from `event.source`), then every window of the browser, the active root
+   * first.
    *
    * AccessibilityWindowInfo exposes no visibility flag; a readable root is the only public
    * signal, so a window that cannot be rooted is skipped. A split or floating browser still
    * reports the address of the page it shows.
    */
-  private fun browserUrlBarTexts(pkg: String): List<String> {
-    val texts = ArrayList<String>(2)
+  private fun browserUrlBarTexts(pkg: String, preferredText: String? = null): List<String> {
+    val texts = ArrayList<String>(3)
+    if (!preferredText.isNullOrBlank()) texts.add(preferredText)
     val active = try {
       rootInActiveWindow
     } catch (error: Throwable) {
       null
     }
-    urlBarTextOf(active, pkg)?.let { texts.add(it) }
+    urlBarTextOf(active, pkg)?.let { text -> if (text !in texts) texts.add(text) }
     try {
-      windows?.forEach { window ->
+      currentWindowList()?.forEach { window ->
+        if (isTinyWindow(window)) return@forEach
         val root = try {
           window.root
         } catch (error: Throwable) {
@@ -1039,6 +1203,9 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun browserUrlBarFocused(pkg: String): Boolean {
     for (root in browserRoots(pkg)) {
       for (viewId in urlBarIds(pkg)) {
+        // A badge or a toolbar container is never typed into, so its focus says nothing
+        // about the user composing an address.
+        if (!isEditableUrlBarId(viewId)) continue
         val focused = try {
           root.findAccessibilityNodeInfosByViewId(viewId)?.any { node -> node.isFocused }
         } catch (error: Throwable) {
@@ -1107,21 +1274,190 @@ class HabitAccessibilityService : AccessibilityService() {
     if (root.packageName?.toString() != pkg) return null
 
     for (viewId in urlBarIds(pkg)) {
-      val text = try {
-        root.findAccessibilityNodeInfosByViewId(viewId)?.firstNotNullOfOrNull { node ->
-          node.text?.toString()?.takeIf { value -> value.isNotBlank() }
-        }
+      val nodes = try {
+        root.findAccessibilityNodeInfosByViewId(viewId)
       } catch (error: Throwable) {
         null
       }
-      if (text != null) return text
+      for (node in nodes.orEmpty()) {
+        val text = extractTextFromUrlNode(node, viewId)
+        if (!text.isNullOrBlank()) return text
+      }
     }
-    // Every installed browser is guarded, but only the eight known packages have a resource
-    // id list and vendors rename those ids between releases. The address field is still the
+    // Every installed browser is guarded, but only the known packages have a resource id
+    // list and vendors rename those ids between releases. The address field is still the
     // only editable node in the browser's own top bar, so it is found directly there — which
     // is what lets a watched website arm the AI scanner in Vivaldi, Kiwi, UC, Opera GX or a
     // renamed Chrome build instead of scanning nothing at all.
     return genericUrlBarText(root)
+  }
+
+  /**
+   * URL text carried by one candidate node, or null when this node holds none.
+   *
+   * Three shapes are handled, all confirmed on device:
+   *  - Chrome's `:id/location_bar_incognito_badge` is not an address at all. A visible badge
+   *    while private tabs are guarded closes the tab through [blockPrivateTab], and the
+   *    extraction deliberately returns null so the caller keeps looking for `:id/url_bar`.
+   *  - Firefox's Jetpack Compose toolbar exposes the address only in `contentDescription`
+   *    ("example.com. Secure connection"); `node.text` is always null there.
+   *  - Chromium's `:id/url_bar` can append status text after a space, which is not part of
+   *    the address.
+   */
+  private fun extractTextFromUrlNode(node: AccessibilityNodeInfo, matchedId: String): String? {
+    if (matchedId.endsWith(INCOGNITO_BADGE_ID_SUFFIX)) {
+      val visible = try {
+        node.isVisibleToUser
+      } catch (error: Throwable) {
+        false
+      }
+      if (visible && incognitoGuardNeeded()) {
+        Log.i(TAG, "Visible private badge — private tab")
+        blockPrivateTab()
+      }
+      return null
+    }
+
+    if (matchedId.contains(ADDRESSBAR_URL_BOX_ID)) {
+      return composeUrlText(contentDescriptionOf(node))
+    }
+
+    if (matchedId.contains(COMPOSABLE_TOOLBAR_ID)) {
+      return composeUrlText(composeToolbarUrlNode(node)?.let { contentDescriptionOf(it) })
+    }
+
+    val rawText = try {
+      node.text?.toString()?.trim()
+    } catch (error: Throwable) {
+      null
+    }
+    if (rawText.isNullOrEmpty()) return null
+    if (matchedId.endsWith(URL_BAR_ID_SUFFIX)) {
+      val spaceIndex = rawText.indexOf(' ')
+      return if (spaceIndex > 0) rawText.substring(0, spaceIndex) else rawText
+    }
+    return rawText
+  }
+
+  /**
+   * Bottom-up URL bar discovery from the event's own source node.
+   *
+   * Starting at `event.source` is what makes Firefox's Jetpack Compose toolbar readable: the
+   * event originates inside the address bar, while a top-down walk from the window root has
+   * to guess a five-level nesting. Climbing stops the moment a WebView / GeckoView appears,
+   * because the event then came from page content and browser chrome is on another branch.
+   *
+   * A candidate only wins when it is the focused editable address field or when it really
+   * yields URL text: a hidden `:id/location_bar_incognito_badge` or an empty `:id/origin`
+   * must never end the search before `:id/url_bar` has been checked.
+   */
+  private fun findUrlNodeBottomUp(
+    startNode: AccessibilityNodeInfo?,
+    viewIds: List<String>
+  ): Pair<AccessibilityNodeInfo, String>? {
+    var node = startNode ?: return null
+    var level = 0
+    while (level <= MAX_BOTTOM_UP_DEPTH) {
+      val className = try {
+        node.className?.toString() ?: ""
+      } catch (error: Throwable) {
+        ""
+      }
+      if (isWebViewClass(className)) return null
+
+      val ownId = try {
+        node.viewIdResourceName
+      } catch (error: Throwable) {
+        null
+      }
+      for (viewId in viewIds) {
+        if (ownId == viewId) {
+          if (isUsableUrlCandidate(node, viewId)) return node to viewId
+          continue
+        }
+        val matches = try {
+          node.findAccessibilityNodeInfosByViewId(viewId)
+        } catch (error: Throwable) {
+          null
+        }
+        for (candidate in matches.orEmpty()) {
+          if (isUsableUrlCandidate(candidate, viewId)) return candidate to viewId
+        }
+      }
+
+      node = try {
+        node.parent
+      } catch (error: Throwable) {
+        null
+      } ?: return null
+      level += 1
+    }
+    return null
+  }
+
+  /** The focused address field, or a node whose text / description is a real address. */
+  private fun isUsableUrlCandidate(node: AccessibilityNodeInfo, viewId: String): Boolean {
+    if (isEditableUrlBarId(viewId)) {
+      val focused = try {
+        node.isFocused
+      } catch (error: Throwable) {
+        false
+      }
+      if (focused) return true
+    }
+    return extractTextFromUrlNode(node, viewId) != null
+  }
+
+  /**
+   * True for ids that wrap an editable address field. A private badge and Firefox's toolbar
+   * container are never typed into, so they are excluded from every focus check.
+   */
+  private fun isEditableUrlBarId(viewId: String): Boolean {
+    val lower = viewId.lowercase()
+    return NON_EDITABLE_URL_IDS.none { suffix -> lower.contains(suffix) }
+  }
+
+  /** `"example.com. Secure connection"` -> `"example.com"`; null when there is no address. */
+  private fun composeUrlText(description: String?): String? {
+    val text = description?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    return text.split(COMPOSE_URL_SEPARATOR)
+      .firstOrNull()
+      ?.trim()
+      ?.takeIf { it.isNotBlank() }
+  }
+
+  /**
+   * The address node inside Firefox's `:id/composable_toolbar`: four levels of first child,
+   * then the second child. Every step is null-checked, so a Compose layout change yields no
+   * text instead of a crash.
+   */
+  private fun composeToolbarUrlNode(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    var current = node
+    repeat(COMPOSE_TOOLBAR_DEPTH) {
+      if (childCountOf(current) <= 0) return null
+      current = childOf(current, 0) ?: return null
+    }
+    if (childCountOf(current) <= 1) return null
+    return childOf(current, 1)
+  }
+
+  private fun contentDescriptionOf(node: AccessibilityNodeInfo): String? = try {
+    node.contentDescription?.toString()
+  } catch (error: Throwable) {
+    null
+  }
+
+  private fun childCountOf(node: AccessibilityNodeInfo): Int = try {
+    node.childCount
+  } catch (error: Throwable) {
+    0
+  }
+
+  private fun childOf(node: AccessibilityNodeInfo, index: Int): AccessibilityNodeInfo? = try {
+    node.getChild(index)
+  } catch (error: Throwable) {
+    null
   }
 
   /**
@@ -1211,12 +1547,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * [AiVisualScanner], which crops to it so the rest of the display is never classified.
    */
   private fun watchedWindow(ai: AiSettings): WatchedWindow? {
-    val currentWindows = try {
-      windows
-    } catch (error: Throwable) {
-      Log.w(TAG, "Window list unavailable: ${error.message}")
-      null
-    } ?: return null
+    val currentWindows = currentWindowList() ?: return null
 
     var largest: WatchedWindow? = null
     var largestArea = 0L
@@ -1224,16 +1555,13 @@ class HabitAccessibilityService : AccessibilityService() {
       // No public visibility flag on AccessibilityWindowInfo: a window with a readable
       // root and real bounds is visible, anything else is skipped.
       if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (isTinyWindow(window)) continue
       val root = try {
         window.root
       } catch (error: Throwable) {
         null
       } ?: continue
-      val windowPackage = try {
-        root.packageName?.toString()
-      } catch (error: Throwable) {
-        null
-      } ?: continue
+      val windowPackage = packageOfWindow(window) ?: continue
       if (windowPackage == packageName || windowPackage == SYSTEM_UI_PACKAGE) continue
 
       // A browser is guarded by its website, exactly like the foreground path: being in the
@@ -1670,10 +1998,23 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun scanPage(pkg: String, event: AccessibilityEvent) {
     if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
+    // Bottom-up first: the event itself usually originates at the URL bar, which is the only
+    // reliable way to read a Compose toolbar. It also tells typing apart from navigation
+    // without a second traversal — a focused address field is the user composing an address.
+    val hit = findUrlNodeBottomUp(event.source, urlBarIds(pkg))
+    if (hit != null && isEditableUrlBarId(hit.second) && isFocused(hit.first)) return
     if (browserUrlBarFocused(pkg)) return
-    val host = currentNavigatedHost(pkg) ?: return
+    val eventText = hit?.let { (node, viewId) -> extractTextFromUrlNode(node, viewId) }
+    val host = currentNavigatedHost(pkg, eventText) ?: return
     if (!AdultFilter.isAdultHost(host)) return
-    HabitGuard.onBlockedHost(this, host)
+    // The browser package rides along so the block can overwrite that tab in place.
+    HabitGuard.onBlockedHost(this, host, pkg)
+  }
+
+  private fun isFocused(node: AccessibilityNodeInfo): Boolean = try {
+    node.isFocused
+  } catch (error: Throwable) {
+    false
   }
 
   /**
@@ -1687,31 +2028,97 @@ class HabitAccessibilityService : AccessibilityService() {
     return AdultFilter.isAdultHost(host)
   }
 
+  /**
+   * URL bar view ids of every supported browser, verified on device.
+   *
+   * Chromium builds show the address in `:id/url_bar`, and in Custom Tabs, PWAs and search
+   * widgets in `:id/origin` as well; Chrome's private badge is listed too, because a visible
+   * one is its own private-tab signal. Firefox from v120 on renders a Jetpack Compose toolbar
+   * (`:id/composable_toolbar` / `ADDRESSBAR_URL_BOX`) where the address lives only in
+   * `contentDescription`, which [extractTextFromUrlNode] reads.
+   *
+   * A browser discovered through PackageManager gets the generic ids below, and
+   * [urlBarTextOf] still falls back to [genericUrlBarText] when none of them exist.
+   */
   private fun urlBarIds(pkg: String): List<String> = when (pkg) {
-    "com.android.chrome", "com.chrome.beta", "com.chrome.dev",
-    "com.brave.browser", "com.microsoft.emmx" -> listOf("$pkg:id/url_bar", "$pkg:id/url_bar_amphibian")
+    "com.android.chrome" -> listOf(
+      "com.android.chrome:id/origin",
+      "com.android.chrome:id/location_bar_incognito_badge",
+      "com.android.chrome:id/url_bar",
+      "com.android.chrome:id/url_bar_amphibian"
+    )
+    "com.chrome.beta" -> listOf(
+      "com.chrome.beta:id/url_bar",
+      "com.chrome.beta:id/origin",
+      "com.chrome.beta:id/url_bar_amphibian"
+    )
+    "com.chrome.dev" -> listOf(
+      "com.chrome.dev:id/url_bar",
+      "com.chrome.dev:id/origin",
+      "com.chrome.dev:id/url_bar_amphibian"
+    )
+    "com.brave.browser" -> listOf(
+      "com.brave.browser:id/url_bar",
+      "com.brave.browser:id/origin",
+      "com.brave.browser:id/url_bar_amphibian"
+    )
+    "com.microsoft.emmx" -> listOf(
+      "com.microsoft.emmx:id/url_bar",
+      "com.microsoft.emmx:id/origin",
+      "com.microsoft.emmx:id/url_bar_amphibian"
+    )
     "com.sec.android.app.sbrowser" -> listOf(
       "com.sec.android.app.sbrowser:id/location_bar_edit_text",
       "com.sec.android.app.sbrowser:id/url_bar"
     )
-    "org.mozilla.firefox", "org.mozilla.firefox_beta" -> listOf(
+    "com.sec.android.app.sbrowser.lite" -> listOf(
+      "com.sec.android.app.sbrowser.lite:id/location_bar_edit_text"
+    )
+    "org.mozilla.firefox" -> listOf(
       "org.mozilla.firefox:id/mozac_browser_toolbar_url_view",
+      "org.mozilla.firefox:id/composable_toolbar",
+      ADDRESSBAR_URL_BOX_ID,
       "org.mozilla.firefox:id/url_bar_title",
       "org.mozilla.firefox:id/url_bar"
     )
-    "com.opera.browser", "com.opera.mini.native" -> listOf(
+    "org.mozilla.firefox_beta" -> listOf(
+      "org.mozilla.firefox_beta:id/mozac_browser_toolbar_url_view",
+      "org.mozilla.firefox_beta:id/composable_toolbar",
+      ADDRESSBAR_URL_BOX_ID,
+      "org.mozilla.firefox_beta:id/url_bar_title",
+      "org.mozilla.firefox_beta:id/url_bar"
+    )
+    "org.mozilla.fenix" -> listOf(
+      "org.mozilla.fenix:id/mozac_browser_toolbar_url_view",
+      "org.mozilla.fenix:id/composable_toolbar",
+      ADDRESSBAR_URL_BOX_ID
+    )
+    "com.opera.browser" -> listOf(
       "com.opera.browser:id/url_field",
-      "com.opera.mini.native:id/url_field",
       "com.opera.browser:id/urlbar_edit_text"
     )
+    "com.opera.mini.native" -> listOf("com.opera.mini.native:id/url_field")
+    "com.opera.browser.beta" -> listOf("com.opera.browser.beta:id/url_field")
+    "com.opera.touch" -> listOf("com.opera.touch:id/addressbarEdit")
+    "com.yandex.browser" -> listOf("com.yandex.browser:id/bro_omnibar_address_title_text")
+    "com.kiwibrowser.browser" -> listOf("com.kiwibrowser.browser:id/url_bar")
+    "com.nationaledtech.spinbrowser" -> listOf(
+      "com.nationaledtech.spinbrowser:id/mozac_browser_toolbar_url_view"
+    )
+    "com.hsv.freeadblockerbrowser" -> listOf("com.hsv.freeadblockerbrowser:id/url_bar")
+    "com.mi.globalbrowser" -> listOf(
+      "com.mi.globalbrowser:id/url",
+      "com.mi.globalbrowser:id/url_bar"
+    )
+    "com.huawei.browser" -> listOf("com.huawei.browser:id/url_bar")
+    "com.vivaldi.browser" -> listOf("com.vivaldi.browser:id/url_bar")
+    "com.ecosia.android" -> listOf("com.ecosia.android:id/url_bar")
+    "com.android.browser" -> listOf("com.android.browser:id/url")
+    "org.adblockplus.browser" -> listOf("org.adblockplus.browser:id/url_bar")
     "com.duckduckgo.mobile.android" -> listOf(
       "com.duckduckgo.mobile.android:id/omnibarTextInput"
     )
-    "com.mi.globalbrowser", "com.android.browser" -> listOf(
-      "com.mi.globalbrowser:id/url_bar",
-      "com.android.browser:id/url"
-    )
-    else -> emptyList()
+    else -> GENERIC_URL_BAR_IDS.map { id -> "$pkg:$id" }
   }
 
   companion object {
@@ -1729,6 +2136,47 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val GENERIC_URL_CHILD_LIMIT = 40
     /** Share of the window height that is browser chrome rather than page content. */
     private const val GENERIC_URL_TOP_RATIO = 0.25f
+    /** Parents climbed from `event.source` before giving up on the bottom-up search. */
+    private const val MAX_BOTTOM_UP_DEPTH = 60
+    /** Firefox's Compose address node: four first children, then the second child. */
+    private const val COMPOSE_TOOLBAR_DEPTH = 4
+    /** Firefox's Compose address box, matched by name because it carries no resource id. */
+    private const val ADDRESSBAR_URL_BOX_ID = "ADDRESSBAR_URL_BOX"
+    private const val COMPOSABLE_TOOLBAR_ID = "composable_toolbar"
+    /** Chrome's private-mode badge, matched as a suffix so vendor builds also match. */
+    private const val INCOGNITO_BADGE_ID_SUFFIX = ":id/location_bar_incognito_badge"
+    /** A Chromium URL bar may append status text after the address. */
+    private const val URL_BAR_ID_SUFFIX = ":id/url_bar"
+    /** `"example.com. Secure connection"` is split on this separator. */
+    private val COMPOSE_URL_SEPARATOR = Regex("\\. ")
+    /**
+     * Ids that are part of the address UI but are neither editable nor an address: a focus
+     * on them says nothing about the user typing an address.
+     */
+    private val NON_EDITABLE_URL_IDS = listOf(
+      "location_bar_incognito_badge",
+      "composable_toolbar"
+    )
+    /**
+     * Resource ids a browser discovered through PackageManager is probed for. Vendors rename
+     * their own ids between releases, so the generic top-bar walk stays the final fallback.
+     */
+    private val GENERIC_URL_BAR_IDS = listOf(
+      "id/url_bar",
+      "id/url",
+      "id/url_field",
+      "id/omnibarTextInput",
+      "id/url_bar_title",
+      "id/location_bar_edit_text",
+      "id/addressbarEdit",
+      "id/bro_omnibar_address_title_text"
+    )
+    /** A window shorter than this is a status strip / toolbar, never an app window. */
+    private const val MIN_WINDOW_HEIGHT_DP = 60f
+    /** A window covering less than 90% of the display height is a floating / split window. */
+    private const val MULTI_WINDOW_HEIGHT_RATIO = 0.9f
+    /** AccessibilityWindowInfo.TYPE_PICTURE_IN_PICTURE, kept as a literal for old APIs. */
+    private const val WINDOW_TYPE_PICTURE_IN_PICTURE = 3
     /** Ancestors walked above a tapped node to tell page content from browser chrome. */
     private const val WEBVIEW_ANCESTOR_DEPTH = 30
     /** Runaway guards for the private-mode walk: browser chrome is small, pages are pruned. */
@@ -1899,6 +2347,26 @@ class HabitAccessibilityService : AccessibilityService() {
       "deactivate this device admin"
     )
 
+    /**
+     * Installed apps that answer an http VIEW intent without being a browser. They register
+     * the filter for deep links, checkout flows or an in-app player, and treating them as
+     * browsers would let the URL filter read their toolbar and close an ordinary app.
+     */
+    private val NON_BROWSER_HTTP_EXCLUDES = setOf(
+      "com.cronometer.android.gold",
+      "com.avast.android.mobilesecurity",
+      "com.taobao.taobao",
+      "com.cdt.civilsdaily",
+      "com.eset.ems2.gp",
+      "com.eureka.android",
+      "com.mxtech.videoplayer.ad",
+      "com.coinbase.android",
+      "de.dhl.paket",
+      "team.opay.pay",
+      "com.buyhatke.assistant",
+      "com.infinum.erste"
+    )
+
     val BROWSER_PACKAGES: Set<String> = setOf(
       "com.android.chrome",
       "com.chrome.beta",
@@ -1906,15 +2374,25 @@ class HabitAccessibilityService : AccessibilityService() {
       "com.brave.browser",
       "com.microsoft.emmx",
       "com.sec.android.app.sbrowser",
+      "com.sec.android.app.sbrowser.lite",
       "org.mozilla.firefox",
       "org.mozilla.firefox_beta",
+      "org.mozilla.fenix",
       "com.opera.browser",
+      "com.opera.browser.beta",
       "com.opera.mini.native",
+      "com.opera.touch",
       "com.duckduckgo.mobile.android",
+      "com.yandex.browser",
       "com.mi.globalbrowser",
       "com.android.browser",
       "com.vivaldi.browser",
       "com.kiwibrowser.browser",
+      "com.nationaledtech.spinbrowser",
+      "com.hsv.freeadblockerbrowser",
+      "com.huawei.browser",
+      "com.ecosia.android",
+      "org.adblockplus.browser",
       "com.uc.browser.en",
       "com.UCMobile.intl",
       "com.opera.gx",

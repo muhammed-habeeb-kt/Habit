@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-12-11 (Part 36: production-only blocking on the central media viewport)_
+_Last updated: 2026-12-11 (Part 37: modern Firefox URL bars, tab overwrite on block)_
 
 ## Product
 
@@ -673,6 +673,32 @@ longer trusts `rootInActiveWindow` alone.
   any frame they inherit. Crops kept a full-width layout; Part 34 then removed the last 8%
   trim. `INCOGNITO_DIAGNOSTIC_BYPASS` no longer exists — the verified private-tab guard and
   its `FLAG_SECURE` fallback stay as described in Part 32.
+- [x] Part 37 — Browser URL detection rewritten bottom-up and the blocked tab is now
+  overwritten in place. `urlBarIds` lists every known browser (Chrome / beta / dev, Brave,
+  Edge, Samsung + Lite, Firefox / beta / Fenix, Opera / Mini / beta / Touch, Yandex, Kiwi,
+  Spin, Free Adblocker, Mi, Huawei, Vivaldi, Ecosia, AOSP, Adblock Plus, DuckDuckGo) with
+  Chromium's `:id/origin` and Chrome's private badge, and an unknown PackageManager browser
+  gets the generic id list plus the top-bar walk. `scanPage` starts at `event.source` and
+  climbs up to 60 parents (`findUrlNodeBottomUp`), stopping dead at a WebView / GeckoView,
+  and only accepts the focused editable field or a node that really yields an address — so a
+  hidden badge or an empty `:id/origin` never ends the search early. Firefox's Jetpack
+  Compose toolbar is read from `contentDescription` (`ADDRESSBAR_URL_BOX`, or four `child(0)`
+  steps then `child(1)` inside `:id/composable_toolbar`), `:id/url_bar` text is cut at its
+  first space, and a focused non-editable badge/toolbar container no longer counts as typing.
+  `AdultFilter.hostOf` strips Chrome's `\u200E`, `www.` / `m.` / `mobile.`, matches the
+  anchored address regex first (loose search as fallback) and memoizes 128 distinct URL bar
+  texts in an `LruCache`; `navigatedHost` also ignores `sfb=blk`. A block now fires
+  `ACTION_VIEW` with the browser's own package + `Browser.EXTRA_APPLICATION_ID` at
+  `https://www.google.com/?sfb=blk`, so the adult tab is destroyed even with no back
+  history; the overlay still follows, Back is the fallback when the redirect is refused, and
+  the 1200 ms check re-reads the URL bar (Back + Home) if the host is still adult. Window
+  scans cache `window.id -> packageName` in `prevWindowPackages` / `currWindowPackages`, skip
+  windows shorter than 60 dp, and treat a `TYPE_SPLIT_SCREEN_DIVIDER` or a window under
+  screen width / 90% height as multi-window, where `ACTION_DISMISS` also closes the
+  floating / PiP window. `NON_BROWSER_HTTP_EXCLUDES` keeps deep-link apps (Taobao, MX Player,
+  Coinbase, DHL, OPay, Avast, ESET, …) from ever being classified as browsers. All three
+  incognito layers, the AI latching, the tamper shield and the day-only attempt counters are
+  unchanged.
 - [x] Part 36 — Production blocking only, and avatars can never block. The AI scanner now
   scores the app's central media viewport (top 14% header, left 18% avatar gutter and right
   4% scrollbar cropped away, for floating windows too), NudeNet ignores every box under 18%
@@ -804,6 +830,11 @@ Part 36 changes Kotlin (the media-viewport crop, the NudeNet box filter, the two
 confirmation and the clean notification line) plus the floating dock's label widths, so the
 development APK must be rebuilt. The manifest and the accessibility XML are unchanged, so
 the service does not need to be toggled off and on.
+
+Part 37 changes Kotlin only (bottom-up URL bar reading, the Compose Firefox extraction, the
+host normalization cache, the safe tab redirect and the window caches), so the development
+APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
+does not need to be toggled off and on after installing it.
 
 Part 35 changes Kotlin only (the lossless 1 s AI tick, the refused-capture hook and the
 once-a-second private-tab poll), so the development APK must be rebuilt. The manifest and the
