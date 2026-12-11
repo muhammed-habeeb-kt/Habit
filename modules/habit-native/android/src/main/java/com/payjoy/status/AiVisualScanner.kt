@@ -37,12 +37,11 @@ import kotlin.math.min
  *
  * A fresh frame every single second while a watched app is in front, and only one frame in
  * flight:
- *  - Stage 1 (TFLite MobileNetV2, 224x224, XNNPACK + fp16) scores three full-width squares
- *    that together cover the whole screen, and stage 2 (ONNX NudeNet 320n, 320x320) adds
+ *  - Stage 1 (TFLite MobileNetV2, 224x224, XNNPACK + fp16) scores three squares cut from
+ *    the app's central media viewport, and stage 2 (ONNX NudeNet 320n, 320x320) adds
  *    explicit-body detections on the tiles stage 1 found suspicious.
- *  - Blocking is instant: the first frame whose tiles reach the POSITIVE levels closes the
- *    app, so a fast scroll or a two-second clip is never missed while a second frame would
- *    have been confirming it.
+ *  - Blocking needs two consecutive positive frames: a small preview scrolled past the chat
+ *    list is never enough, while a playing video or an opened 18+ post blocks within ~2 s.
  *  - There is no "screen did not change" gate and no adaptive slow-down: every tick takes a
  *    screenshot and classifies it, so a still explicit image is re-scored every second and
  *    the loop can never fall behind the content.
@@ -52,9 +51,9 @@ import kotlin.math.min
  * bitmap and hardware buffer is released in a `finally` block, and models are loaded lazily
  * on the scanner thread.
  *
- * Every failure is recorded instead of swallowed: the foreground notification and the Apps
- * tab diagnostic card read [statusMap] / [summary], so a screenshot error, a broken model
- * or a missing permission is visible on the phone instead of looking like "nothing happens".
+ * Every failure is recorded instead of swallowed: the foreground notification reads
+ * [summary] and the bridge exposes [statusMap], so a screenshot error, a broken model or a
+ * missing permission is visible on the phone instead of looking like "nothing happens".
  */
 object AiVisualScanner {
   private const val TAG = "AiVisualScanner"
@@ -150,6 +149,12 @@ object AiVisualScanner {
   @Volatile private var activeBounds: Rect? = null
 
   @Volatile private var lastCaptureAt = 0L
+  /**
+   * Positives seen in a row. Two in a row mean the media stayed on screen for ~2 s, which
+   * is what separates a real video / post from an avatar or a thumbnail scrolled past the
+   * chat list. Reset by any safe frame and by every start / stop.
+   */
+  @Volatile private var consecutivePositiveFrames = 0
 
   // region diagnostics
   @Volatile private var appLabel: String? = null
@@ -303,6 +308,7 @@ object AiVisualScanner {
     isProcessing.set(false)
     running = true
     frameCount = 0
+    consecutivePositiveFrames = 0
     lastVerdict = "starting"
     mainHandler.removeCallbacks(tick)
     mainHandler.post(tick)
@@ -322,6 +328,7 @@ object AiVisualScanner {
     activePackage = null
     activeDomain = null
     activeBounds = null
+    consecutivePositiveFrames = 0
     if (!lastVerdict.startsWith("blocked") && lastVerdict != "idle") lastVerdict = "stopped"
   }
 
@@ -392,9 +399,10 @@ object AiVisualScanner {
   }
 
   /**
-   * Live line for the persistent notification: the watched app, the frame counter and both
-   * scores, so the user can see the scanner working inside the app. A model that failed to
-   * load is reported by name instead of leaving a silent notification.
+   * Live line for the persistent notification. Production text only: the watched app and
+   * that the scanner is on, never the per-frame model scores (those would rewrite the
+   * notification every second with debug numbers). A model that failed to load or a frame
+   * error is still reported by name, so a broken scanner is never silent.
    */
   fun summary(): String? {
     val label = appLabel ?: activePackage ?: "app"
@@ -409,8 +417,7 @@ object AiVisualScanner {
     if (!running) {
       return error?.let { "AI idle — last error: $it" }
     }
-    return "Watching $label • Frame #$frameCount • mob: ${format(lastStage1Score)}" +
-      " • nude: ${format(lastStage2Score)}"
+    return "Watching $label • AI protection on"
   }
 
   // endregion
@@ -681,8 +688,8 @@ object AiVisualScanner {
       return
     }
 
-    // Only the watched area is classified: the whole screen as three full-width squares
-    // for a full-screen window, or the floating / split window's own rectangle.
+    // Only the watched media area is classified: the central viewport as three squares for
+    // a full-screen window, or the floating / split window's own rectangle.
     val plan = planTiles(screen)
     val tiles = ArrayList<Bitmap>(plan.rects.size)
     val tileNames = ArrayList<String>(plan.rects.size)
@@ -753,65 +760,75 @@ object AiVisualScanner {
       lastFrameAt = SystemClock.elapsedRealtime()
       frameCount += 1
 
-      // INSTANT block: the moment stage 1 comes back positive the app is closed, without
-      // waiting for NudeNet or for any second frame. This is the millisecond a fast scroll
-      // past a photo is caught on; the extra detector only ever runs when stage 1 is unsure.
+      // Stage 1 decides the frame on its own when it is sure. A positive stage 1 tile is
+      // remembered here, but it does not block until the confirmation frame arrives: a chat
+      // list scroll is exactly the case where a single frame can look wrong.
       val instantIndex = scores.indices.firstOrNull { index -> positiveFromStage1(index) }
-      if (instantIndex != null) {
-        blockCount += 1
-        lastVerdict = "blocked (instant stage1: ${describeIndex(instantIndex, 0f)})"
-        triggerBlock(pkg, plan.floating)
-        return
-      }
+      var reason: String? =
+        instantIndex?.let { index -> "stage1 ${describeIndex(index, 0f)}" }
 
-      // Stage 2 is additive: it runs on tiles with any stage 1 signal, so `s_nude_max`
-      // can still flag an explicit frame stage 1 was unsure about.
-      val gated = scores.indices.filter { index ->
-        val output = probabilities[index] ?: return@filter false
-        scores[index] >= AiCascadeConfig.STAGE2_GATE_SCORE ||
-          probability(output, 3) >= AiCascadeConfig.STAGE2_GATE_PORN ||
-          probability(output, 4) >= AiCascadeConfig.STAGE2_GATE_SEXY
-      }
+      // Stage 2 is additive: it runs on tiles with any stage 1 signal, so `s_nude_max` can
+      // still flag an explicit frame stage 1 was unsure about. It is skipped when stage 1
+      // already flagged the frame, so a clear hit costs one classifier run.
+      var nudeMax = 0f
+      if (instantIndex == null) {
+        val gated = scores.indices.filter { index ->
+          val output = probabilities[index] ?: return@filter false
+          scores[index] >= AiCascadeConfig.STAGE2_GATE_SCORE ||
+            probability(output, 3) >= AiCascadeConfig.STAGE2_GATE_PORN ||
+            probability(output, 4) >= AiCascadeConfig.STAGE2_GATE_SEXY
+        }
 
-      val nudity = arrayOfNulls<NudeResult>(tiles.size)
-      for (index in gated) nudity[index] = stage2Detail(tiles[index])
-      val nudeMax = nudity.maxOfOrNull { it?.score ?: 0f } ?: 0f
+        val nudity = arrayOfNulls<NudeResult>(tiles.size)
+        for (index in gated) nudity[index] = stage2Detail(tiles[index])
+        nudeMax = nudity.maxOfOrNull { it?.score ?: 0f } ?: 0f
+
+        // POSITIVE definition: ANY tile that reaches one of these levels makes this an 18+
+        // frame.
+        //
+        // A tile without human skin in it is never positive from stage 1, and `Hentai`
+        // alone needs full confidence or NudeNet confirmation. That keeps dark-mode
+        // websites and code dashboards out of the cascade while a real photo still scores
+        // normally.
+        val positiveIndex = scores.indices.firstOrNull { index ->
+          val output = probabilities[index] ?: return@firstOrNull false
+          val nudeScore = nudity[index]?.score ?: 0f
+          if (!stage1Allowed(index)) {
+            return@firstOrNull nudeScore >= AiCascadeConfig.SKINLESS_NUDE_CONFIRM
+          }
+          val hentai = if (hentaiTrusted(index, nudeScore)) probability(output, 1) else 0f
+          val porn = probability(output, 3)
+          val explicit = porn + hentai
+          val combined = porn + hentai + thresholds.sexyWeight * probability(output, 4)
+          combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
+            explicit >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
+            probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY ||
+            nudeScore >= AiCascadeConfig.POSITIVE_NUDE
+        }
+
+        if (positiveIndex != null) {
+          reason = "nudenet ${describeIndex(positiveIndex, nudity[positiveIndex]?.score ?: 0f)}"
+        }
+      }
       lastStage2Score = nudeMax
 
-      // POSITIVE definition: ANY tile that reaches one of these levels makes this an 18+
-      // frame, and one positive frame blocks on the spot. A fast scroll past a photo or a
-      // two-second clip is the normal case, so waiting for a second confirming screen would
-      // miss exactly the content the scanner exists for.
-      //
-      // A tile without human skin in it is never positive from stage 1, and `Hentai` alone
-      // needs full confidence or NudeNet confirmation. That keeps dark-mode websites and
-      // code dashboards out of the cascade while a real photo still scores normally.
-      val positiveIndex = scores.indices.firstOrNull { index ->
-        val output = probabilities[index] ?: return@firstOrNull false
-        val nudeScore = nudity[index]?.score ?: 0f
-        if (!stage1Allowed(index)) {
-          return@firstOrNull nudeScore >= AiCascadeConfig.SKINLESS_NUDE_CONFIRM
+      // Two consecutive positive frames are required before the block screen appears. A
+      // profile picture, an avatar-sized thumbnail or a single odd frame never gets there,
+      // while a playing video / opened 18+ post is positive on every frame and blocks in
+      // ~2 s. A safe frame clears the streak immediately.
+      if (reason != null) {
+        consecutivePositiveFrames += 1
+        if (consecutivePositiveFrames >= AiCascadeConfig.CONFIRM_FRAMES) {
+          blockCount += 1
+          lastVerdict =
+            "blocked (${consecutivePositiveFrames} frames: $reason)"
+          triggerBlock(pkg, plan.floating)
+          return
         }
-        val hentai = if (hentaiTrusted(index, nudeScore)) probability(output, 1) else 0f
-        val porn = probability(output, 3)
-        val explicit = porn + hentai
-        val combined = porn + hentai + thresholds.sexyWeight * probability(output, 4)
-        combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
-          explicit >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
-          probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY ||
-          nudeScore >= AiCascadeConfig.POSITIVE_NUDE
-      }
-
-      val reason = positiveIndex?.let { index ->
-        describeIndex(index, nudity[index]?.score ?: 0f)
-      }
-
-      if (positiveIndex != null) {
-        // Stage 1 was unsure and NudeNet confirmed: still one frame, no confirmation screen.
-        blockCount += 1
-        lastVerdict = "blocked (nudenet confirmed: $reason)"
-        triggerBlock(pkg, plan.floating)
+        lastVerdict =
+          "confirming $consecutivePositiveFrames/${AiCascadeConfig.CONFIRM_FRAMES} ($reason)"
       } else {
+        consecutivePositiveFrames = 0
         lastVerdict = "safe (stage1 ${format(strongest)}, nudenet ${format(nudeMax)})"
       }
     } finally {
@@ -834,10 +851,10 @@ object AiVisualScanner {
    * with `coerceIn` (and [safeCrop]) before `Bitmap.createBitmap` sees it, so a stale or
    * unscaled window rectangle can never throw IllegalArgumentException.
    *
-   * Case A — a full-screen window (or no bounds at all): three full-width overlapping
-   * squares (top, centre, bottom) over the WHOLE screen, from the first pixel row to the
-   * last. Nothing is trimmed and no gutter is left out, so a photo or video anywhere on
-   * screen is always inside a tile.
+   * Case A — a full-screen window (or no bounds at all): the app's central media viewport
+   * (top 14% header, left 18% avatar gutter and the 4% right scrollbar strip removed) is
+   * covered by three overlapping squares (top, centre, bottom). Only video / photo content
+   * is ever classified, so scrolling a chat list full of circular avatars cannot block.
    *
    * Case B — a floating or split window: the screenshot is cropped to the window first (its
    * own title bar dropped), so no CPU is spent on the rest of the display. A window that is
@@ -865,26 +882,31 @@ object AiVisualScanner {
       // The window's own title / drag bar is a control strip, never content.
       val titleBar = (windowHeight * AiCascadeConfig.WINDOW_TITLE_RATIO).toInt()
       val contentTop = (top + titleBar).coerceAtMost(bottom - 1)
-      val contentHeight = (bottom - contentTop).coerceAtLeast(1)
+      // The same media rule as the full-screen case: a floating Telegram window has the
+      // same avatar header and left avatar gutter, so they are cropped away there too.
+      val media = mediaViewport(left, contentTop, right, bottom)
+      val mediaTop = media.top
+      val mediaWidth = (media.right - media.left).coerceAtLeast(1)
+      val mediaHeight = (media.bottom - mediaTop).coerceAtLeast(1)
       val ratio =
-        maxOf(windowWidth, contentHeight).toFloat() / minOf(windowWidth, contentHeight).toFloat()
-      val side = minOf(windowWidth, contentHeight).coerceAtLeast(1)
+        maxOf(mediaWidth, mediaHeight).toFloat() / minOf(mediaWidth, mediaHeight).toFloat()
+      val side = minOf(mediaWidth, mediaHeight).coerceAtLeast(1)
       if (ratio <= AiCascadeConfig.WINDOW_SQUARE_RATIO) {
-        val x = left + (windowWidth - side) / 2
-        val y = contentTop + (contentHeight - side) / 2
+        val x = media.left + (mediaWidth - side) / 2
+        val y = mediaTop + (mediaHeight - side) / 2
         return TilePlan(listOf(Rect(x, y, x + side, y + side)), listOf("window"), true)
       }
-      if (windowWidth >= contentHeight) {
-        val y = contentTop + (contentHeight - side) / 2
-        val xs = intArrayOf(left, right - side).distinct()
+      if (mediaWidth >= mediaHeight) {
+        val y = mediaTop + (mediaHeight - side) / 2
+        val xs = intArrayOf(media.left, media.right - side).distinct()
         return TilePlan(
           xs.map { x -> Rect(x, y, x + side, y + side) },
           windowTileNames(xs.size),
           true
         )
       }
-      val x = left + (windowWidth - side) / 2
-      val ys = intArrayOf(contentTop, bottom - side).distinct()
+      val x = media.left + (mediaWidth - side) / 2
+      val ys = intArrayOf(mediaTop, media.bottom - side).distinct()
       return TilePlan(
         ys.map { y -> Rect(x, y, x + side, y + side) },
         windowTileNames(ys.size),
@@ -892,18 +914,39 @@ object AiVisualScanner {
       )
     }
 
-    // Three squares as wide as the display, covering it from the top row to the bottom row.
-    // No status-bar strip is dropped and no avatar gutter is masked out, so the tiles
-    // together contain every pixel of the screen.
-    val tileSide = min(screenWidth, screenHeight).coerceAtLeast(1)
-    val x = (screenWidth - tileSide) / 2
-    val yEnd = (screenHeight - tileSide).coerceAtLeast(0)
-    val offsets = intArrayOf(0, yEnd / 2, yEnd)
+    // The app's central media viewport: the status bar / header strip with its circular
+    // profile avatar (top 14%), the chat-list avatar gutter (left 18%) and the scrollbar
+    // strip (right 4%) are not content and are excluded. Three overlapping squares cover
+    // what is left from top to bottom, which is exactly where video and posts play.
+    val media = mediaViewport(0, 0, screenWidth, screenHeight)
+    val mediaWidth = (media.right - media.left).coerceAtLeast(1)
+    val mediaHeight = (media.bottom - media.top).coerceAtLeast(1)
+    val tileSide = min(mediaWidth, mediaHeight).coerceAtLeast(1)
+    val x = media.left + (mediaWidth - tileSide) / 2
+    val yEnd = (mediaHeight - tileSide).coerceAtLeast(0)
+    // A wide-enough viewport makes the three offsets collapse into one; dedupe them so the
+    // same square is never classified (and stage-1 scored) three times.
+    val offsets = intArrayOf(0, yEnd / 2, yEnd).distinct()
     return TilePlan(
-      offsets.map { y -> Rect(x, y, x + tileSide, y + tileSide) },
-      TILE_NAMES.toList(),
+      offsets.map { y -> Rect(x, media.top + y, x + tileSide, media.top + y + tileSide) },
+      if (offsets.size == 3) TILE_NAMES.toList() else windowTileNames(offsets.size),
       false
     )
+  }
+
+  /**
+   * The app's central media viewport inside [left, top]-[right, bottom]: the top header and
+   * the left avatar gutter are dropped, because circular profile pictures live there and
+   * must never be the thing that closes the app.
+   */
+  private fun mediaViewport(left: Int, top: Int, right: Int, bottom: Int): Rect {
+    val width = (right - left).coerceAtLeast(1)
+    val height = (bottom - top).coerceAtLeast(1)
+    val x0 = left + (width * AiCascadeConfig.MEDIA_LEFT_RATIO).toInt()
+    val x1 = left + (width * AiCascadeConfig.MEDIA_RIGHT_RATIO).toInt()
+    val y0 = top + (height * AiCascadeConfig.MEDIA_TOP_RATIO).toInt()
+    val y1 = top + (height * AiCascadeConfig.MEDIA_BOTTOM_RATIO).toInt()
+    return Rect(x0, y0, x1.coerceAtLeast(x0 + 1), y1.coerceAtLeast(y0 + 1))
   }
 
   private fun windowTileNames(count: Int): List<String> =
@@ -1260,19 +1303,21 @@ object AiVisualScanner {
       return if (index in values.indices) values[index] else 0f
     }
 
-    // Only icons, emoji and stickers are ignored (< 6% of the crop side). Real adult
-    // photos and thumbnails are kept no matter how small they are, because the old 18% /
-    // 4%-area filter was blinding NudeNet on Telegram media. Boxes are in input pixels for
-    // the bundled export; a normalized export (all sides <= 1.5) is scaled up first.
+    // Only substantial media counts. A detection narrower or shorter than 18% of the crop
+    // side (58 px of 320) or covering less than 4% of the crop area is an icon, an emoji or
+    // a circular profile avatar, never a real photo or video, so it is ignored. Boxes are
+    // in input pixels for the bundled export; a normalized export (all sides <= 1.5) is
+    // scaled up first.
     val size = AiCascadeConfig.STAGE2_INPUT_SIZE.toFloat()
     val minSide = size * AiCascadeConfig.MIN_NUDE_BOX_RATIO
+    val minArea = size * size * AiCascadeConfig.MIN_NUDE_BOX_AREA_RATIO
     val bigEnough = BooleanArray(anchors) { anchor ->
       val width = abs(valueAt(2, anchor))
       val height = abs(valueAt(3, anchor))
       val scale = if (width <= 1.5f && height <= 1.5f) size else 1f
       val widthPx = width * scale
       val heightPx = height * scale
-      widthPx >= minSide && heightPx >= minSide
+      widthPx >= minSide && heightPx >= minSide && widthPx * heightPx >= minArea
     }
 
     var best = 0f

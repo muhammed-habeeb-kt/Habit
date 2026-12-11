@@ -203,8 +203,8 @@ class HabitModule : Module() {
       HabitStore.snapshot(appCtx)
     }
 
-    // Live diagnostics for the Apps tab card: what the scanner is doing right now, which
-    // models loaded, the last two scores and the exact last error.
+    // Live diagnostics behind the bridge (the AI tab no longer shows a debug card): what
+    // the scanner is doing right now, which models loaded and the exact last error.
     AsyncFunction("getAiScannerStatus") {
       AiVisualScanner.statusMap(appCtx)
     }

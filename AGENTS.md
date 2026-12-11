@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-11-17 (Part 35: no AI tick is ever skipped and FLAG_SECURE stays live)_
+_Last updated: 2026-12-11 (Part 36: production-only blocking on the central media viewport)_
 
 ## Product
 
@@ -260,59 +260,48 @@ section lists the surface area and the rules the engine keeps.
    `rootInActiveWindow` during video playback is not an app switch and never stops it.
 3. **Capture** — `AccessibilityService.takeScreenshot()` (Android 11+/API 30) on the default
    display while the screen is interactive. The frame is copied from the hardware buffer to
-   ARGB_8888 and cut into top, centre and bottom squares. `FLAG_SECURE` windows are the
-   honest “protected screens” limit.
-4. **Classification** — three full-width squares (top / centre / bottom) covering the WHOLE
-   screen, from the first pixel row to the last: no status-bar strip and no left avatar
-   gutter is ever cut, so media anywhere on screen is inside a tile. Stage 1 (NSFW MobileNetV2,
-   `FLOAT32 [1,224,224,3] -> [1,5]`) scores `Porn + Hentai + sexyWeight*Sexy` (`0.80` high
-   and balanced, `0.30` low). A tile is **positive** when it reaches combined `0.38`,
-   `Porn + Hentai` `0.20`, `Sexy` `0.48` or NudeNet `s_nude_max` `0.20`; stage 2 (NudeNet
-   320n, `FLOAT32 [N,3,H,W] -> [N,22,A]`) is additive only, runs on tiles that crossed the
-   0.05 / porn 0.015 gate, and ignores only boxes smaller than 6% of the crop side. Blocking
-   is **single-frame and instant**: stage 1 alone closes the app the millisecond it goes
-   positive (NudeNet only runs when stage 1 is unsure, and a NudeNet-only hit blocks too).
-   There is no confirmation frame and no frame is ever skipped, so a fast scroll past a
-   photo, a short clip or a still image is caught on the first frame that saw it.
+   ARGB_8888 and cut into top, centre and bottom squares of the app's media viewport.
+   `FLAG_SECURE` windows are the honest “protected screens” limit.
+4. **Classification** — three overlapping squares inside the app's **central media viewport**
+   (Part 36): the top 14% (status bar + app header with the circular profile avatar), the
+   left 18% (chat-list / message avatar gutter) and the right 4% (scrollbar) are cropped
+   away, so a chat list full of small circular avatars is never what gets scored. Stage 1
+   (NSFW MobileNetV2, `FLOAT32 [1,224,224,3] -> [1,5]`) scores
+   `Porn + Hentai + sexyWeight*Sexy` (`0.80` high and balanced, `0.30` low). A tile is
+   **positive** when it reaches combined `0.38`, `Porn + Hentai` `0.20`, `Sexy` `0.48` or
+   NudeNet `s_nude_max` `0.20`; stage 2 (NudeNet 320n, `FLOAT32 [N,3,H,W] -> [N,22,A]`) is
+   additive only, runs on tiles that crossed the 0.05 / porn 0.015 gate, and ignores every
+   box narrower or shorter than 18% of the crop side (58 px of 320) or smaller than 4% of
+   the crop area, so icons, emoji and avatars never count. A block needs
+   `AiCascadeConfig.CONFIRM_FRAMES` (2) **consecutive** positive frames, ~2 s of media on
+   screen: a thumbnail scrolled past the chat list clears on the next frame, while a playing
+   video or an opened 18+ post stays positive and blocks. A safe frame resets the streak.
+   There is no pixel-diff gate and no frame is ever skipped.
 5. **Verdict** — `HabitGuard.onAiMatch(context, "<pkg>:ai-screenshot", appLabel)` keeps the
    5-second dedupe stable, shows `• AI • APP`, presses Back before the overlay takes focus,
    and falls back to Home when the overlay was refused. A refused capture is not swallowed
    either: `onScreenshotRefused(pkg, code)` hands the FLAG_SECURE refusal of a browser frame
    to the private-tab guard (Part 35), so the secure-window layer keeps running even while
    the cascade owns Android's one-per-second screenshot quota.
-6. **Diagnostics** — `getAiScannerStatus` / `testAiModels` / `canDrawOverlays` on the bridge;
-   live notification line (`Watching Telegram • Frame #12 • mob: 0.14 • nude: 0.02`,
-   or `AI Model Error: <reason>` when a model cannot load), and
-   the Apps tab status card with a model self-test. Never let a model or screenshot failure
-   disappear into a log line again.
+6. **Diagnostics** — `getAiScannerStatus` / `testAiModels` / `canDrawOverlays` stay on the
+   bridge, but the Apps tab has no debug card any more (Part 36): its only extra surface is
+   the compact overlay-permission fix banner, like Home. The persistent notification keeps a
+   clean production line (`Watching Telegram • AI protection on`, or
+   `AI Model Error: <reason>` when a model cannot load) and never the per-second
+   `mob` / `nude` numbers. Never let a model or screenshot failure disappear into a log line
+   again.
 7. **Lifecycle** — models load lazily on the scanner thread (retried every 15 s after a
    failure), and `release()` closes the interpreter/session when the accessibility service
    goes away or `HabitGuard.detach` runs.
 
-### Debug session recorder (Part 9)
+### No calibration mode (Part 36)
 
-Built for threshold calibration, not for protection:
-
-8. **Toggles** — `AiSettings.debugRecordingEnabled` and `AiSettings.debugDryRun`
-   (`HabitStore.setAiDebugRecording` / `setAiDebugDryRun`), surfaced as the two switches in
-   the `Live AI scanner status` card. Dry-run is only live while recording is on, and
-   switching recording off clears it, so blocking can never be suppressed by a stale flag.
-9. **Per frame while recording** — stage 1 runs on all three tiles (full probability vector
-   kept) and stage 2 runs on all three tiles too, even when stage 1 is blocked or below the
-   gate. The whole screenshot is saved as `filesDir/ai_debug_session/frames/frame_0001.jpg` (540 px wide,
-   JPEG 72) and one row is appended to `filesDir/ai_debug_session/scan_log.csv` with the
-   columns `frame_id,image_file,timestamp,package_name,sensitivity_mode,s_mob_max,
-   winning_tile,mob_top,mob_center,mob_bottom,p_porn,p_hentai,p_sexy,p_neutral,p_drawing,
-   s_nude_max,nude_top_class,nude_top_tile,unsure_strikes,would_block,verdict_reason,
-   stage1_ms,stage2_ms,total_ms`.
-10. **Cascade** — `would_block` is still decided by the normal rules, on the gated tiles
-    only, so a recorded log never disagrees with production. Record-only mode blocks as
-    usual; dry-run logs `would block (dry run)` and the notification shows `DRY RUN`, so a
-    long scrolling session records uninterrupted.
-11. **Export** — `exportAiDebugSession()` copies `Download/Habit_scan_log_<timestamp>.csv`
-    and `Download/Habit_debug_session_<timestamp>.zip` (CSV + `frames/`) through
-    `MediaStore.Downloads`, which needs no storage permission on Android 10+; the exact
-    paths come back to JS. `clearAiDebugSession()` deletes the CSV and every frame.
+The Part 9 debug recorder is gone: no `dryRunMode` / `debugRecordingEnabled` field exists in
+`AiSettings`, every captured frame is analysed exactly like production and a detection
+blocks. `HabitStore.init` wipes any `dry_run_mode` / `dry_run` / `debug_recording_enabled` /
+`debugRecordingEnabled` / `debugDryRun` key an older build left behind, so the scanner can
+never stay stuck in a non-blocking mode, and `clearAiDebugSessionDir` deletes the old
+`ai_debug_session` frames and CSV on every start and on accessibility reconnect.
 
 ### Aggressive accuracy + power gates (Part 10)
 
@@ -322,11 +311,10 @@ Built for threshold calibration, not for protection:
 13. **No adaptive timer (Part 34)** — `RELAXED_*` / `ADAPTIVE_*`,
     `AiVisualScanner.noteUserActivity()` and the 2200 ms slow-down are deleted. The interval
     is exactly `CAPTURE_INTERVAL_MS` (1000 ms) for as long as a watched app is in front.
-14. **Text/emoji trap** — `HabitAccessibilityService.scanWatchedAppText` reads the visible
-    node text of a selected app (no screenshot, no model) and blocks immediately on adult
-    indicators (`🔞`, `കാമം`, `kambi`, `mallu hot`, `onlyfans`, `nsfw`, `ullu`, …). It is
-    throttled to 250 ms, skips Habit's own UI, respects protection state and AI dry-run, and
-    blocks through the same `HabitGuard.onAiMatch("<pkg>:ai-text")` flow.
+14. **No text trap (Part 36)** — the Part 10 `scanWatchedAppText` node-text trap and its
+    adult keywords are deleted. A watched app is judged by its pixels only, so scrolling a
+    chat list past channel / group titles can never block; there is no `<pkg>:ai-text`
+    verdict any more, and the block screen is only ever driven by a screenshot verdict.
 
 ### Watched websites (Part 11)
 
@@ -511,14 +499,17 @@ longer trusts `rootInActiveWindow` alone.
 - [x] Part 7 — on-device AI screenshot cascade (both models, lifecycle, overlay sources).
 - [x] Part 8 — AI reliability: all-app event routing, centre tile, verified tensors,
   compressed-asset fallback, overlay fallback + `SYSTEM_ALERT_WINDOW`, live notification
-  diagnostics and the AI-tab status card with a model self-test.
+  diagnostics and the AI-tab status card with a model self-test. (The card was removed in
+  Part 36; the bridge calls it used stay.)
 - [x] Part 9 — AI debug session recorder: every frame as a JPEG + CSV row (both stages on
   all three tiles), dry-run logging, one-tap CSV + ZIP export into `Download/` via
-  `MediaStore`, and a clear button.
+  `MediaStore`, and a clear button. (Removed again in Part 36: production only, no dry-run
+  switch and no debug card.)
 - [x] Part 10 — accuracy and battery: stage 1 blocks on its own (NudeNet can no longer veto
   it), NudeNet runs only on gated tiles, XNNPACK + fp16 on the TFLite interpreter, and the
   instant text/emoji trap inside watched apps. (Its 16x16 pixel gate and 2.2 s battery
-  saver were removed again in Part 34: both skipped frames that mattered.)
+  saver were removed again in Part 34: both skipped frames that mattered, and its text trap
+  was removed in Part 36 so chat-list titles can never block.)
 - [x] Part 12 — Settings tamper shield: Strict/Aggressive kick the user out of Habit's
   accessibility toggle and app-info / clear-data / uninstall / device-admin screens from the
   node tree only (zero frames), with a 12 s battery/autostart grace window, `• TAMPER SHIELD`
@@ -682,6 +673,16 @@ longer trusts `rootInActiveWindow` alone.
   any frame they inherit. Crops kept a full-width layout; Part 34 then removed the last 8%
   trim. `INCOGNITO_DIAGNOSTIC_BYPASS` no longer exists — the verified private-tab guard and
   its `FLAG_SECURE` fallback stay as described in Part 32.
+- [x] Part 36 — Production blocking only, and avatars can never block. The AI scanner now
+  scores the app's central media viewport (top 14% header, left 18% avatar gutter and right
+  4% scrollbar cropped away, for floating windows too), NudeNet ignores every box under 18%
+  of the crop side or 4% of its area, and a block needs two consecutive positive frames, so
+  scrolling Telegram's chat list no longer closes the app while a playing video or an opened
+  18+ post still blocks in ~2 s. The debug recorder is fully gone (no `dryRunMode` /
+  `debugRecordingEnabled` field, stale `dry_run_mode` keys wiped on every start), the AI tab
+  no longer shows the `Live AI scanner status` card, and the persistent notification reads
+  `Watching <app> • AI protection on` instead of per-second `mob` / `nude` scores. The
+  floating dock's labels were widened so `Settings` never truncates to `Setti…`.
 - [x] Part 35 — No frame is ever lost and the secure-window layer is continuous. The AI tick
   waits out the exact remainder of its interval instead of dropping an early tick (and
   retries 120 ms after a busy frame) so the cascade is a true 1000 ms rhythm; a refused
@@ -798,6 +799,11 @@ Part 34 changes Kotlin only (the fixed 1 s full-screen loop, the instant stage-1
 unconditional in-flight release and the screenshot-capability proof), so the development
 APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
 does not need to be toggled off and on after installing it.
+
+Part 36 changes Kotlin (the media-viewport crop, the NudeNet box filter, the two-frame
+confirmation and the clean notification line) plus the floating dock's label widths, so the
+development APK must be rebuilt. The manifest and the accessibility XML are unchanged, so
+the service does not need to be toggled off and on.
 
 Part 35 changes Kotlin only (the lossless 1 s AI tick, the refused-capture hook and the
 once-a-second private-tab poll), so the development APK must be rebuilt. The manifest and the

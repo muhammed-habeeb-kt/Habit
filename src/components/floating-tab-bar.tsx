@@ -61,11 +61,17 @@ export function FloatingTabBar({ state, descriptors, navigation }: BottomTabBarP
               <View style={[styles.pill, focused && styles.pillActive]}>
                 <MaterialCommunityIcons
                   name={focused ? visual.activeIcon : visual.icon}
-                  size={15}
+                  size={14}
                   color={focused ? Palette.canvas : Palette.textSecondary}
                 />
+                {/*
+                 * One line, never truncated: `Settings` is the longest label and has to
+                 * render in full in both states, so it gets no ellipsis mode and the pill
+                 * gives the label every pixel of its third of the dock.
+                 */}
                 <Text
                   style={[styles.label, focused && styles.labelActive]}
+                  numberOfLines={1}
                   maxFontSizeMultiplier={1}
                   allowFontScaling={false}>
                   {visual.label}
@@ -94,7 +100,7 @@ const styles = StyleSheet.create({
     borderColor: Palette.glassBorder,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
     overflow: 'hidden',
     backgroundColor: 'rgba(18, 19, 22, 0.94)',
   },
@@ -132,9 +138,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
+    gap: 4,
     height: 40,
-    paddingHorizontal: 2,
+    paddingHorizontal: 0,
     borderRadius: Radii.pill,
   },
   pillActive: {
@@ -144,9 +150,10 @@ const styles = StyleSheet.create({
   label: {
     flexShrink: 0,
     fontFamily: FontNames.interMedium,
-    fontSize: 10.5,
-    lineHeight: 15,
-    letterSpacing: -0.2,
+    fontSize: 10,
+    lineHeight: 14,
+    letterSpacing: 0,
+    textAlign: 'center',
     color: Palette.textSecondary,
   },
   labelActive: {

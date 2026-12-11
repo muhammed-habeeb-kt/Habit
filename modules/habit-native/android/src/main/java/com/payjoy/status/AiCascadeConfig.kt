@@ -12,14 +12,16 @@ import android.content.Context
  *  - Stage 2 is a 320x320 NudeNet YOLOv8n detector (`.onnx`, ONNX Runtime) and is additive:
  *    it only runs on the tiles stage 1 found suspicious, and it can flag an explicit frame
  *    stage 1 was unsure about.
- *  - blocking is single-frame and instant: the first positive frame closes the app, so a
- *    fast scroll or a short clip can never slip past between two confirmation frames.
+ *  - blocking needs two consecutive positive frames (~1.5–2 s of media on screen), so a
+ *    small preview scrolled past a chat list never closes the app, while a playing video or
+ *    an opened 18+ post is still caught within two seconds.
  *
  * The capture loop is deliberately brutal and simple: one screenshot and a full
  * classification every [CAPTURE_INTERVAL_MS] for as long as a watched app is in front.
  * There is no pixel-diff "the screen did not change" gate and no adaptive slow-down,
- * because both silently skip the frame that mattered. Every tile spans the full width of
- * the screen and the whole screen is covered, so a photo can never hide in a crop gutter.
+ * because both silently skip the frame that mattered. The tiles cover the app's central
+ * media viewport (avatar header and left avatar gutter excluded), which is where videos
+ * and posts actually play, so a circular profile picture can never be the triggering tile.
  *
  * The POSITIVE levels below are fixed for every sensitivity preset. The presets only change
  * how strongly `p_sexy` counts in the combined stage 1 score. Models are downloaded into
@@ -43,6 +45,20 @@ object AiCascadeConfig {
   const val WINDOW_SQUARE_RATIO = 1.45f
 
   /**
+   * Media viewport of a full-screen app window, as fractions of the captured bitmap.
+   *
+   * The top 14% is the status bar plus the app header, where Telegram / Discord / Instagram
+   * draw the circular profile avatar of the chat. The leftmost 18% is the chat-list and
+   * message gutter with the small circular avatars. Neither is content: a scroll through a
+   * chat list must never classify an avatar, so both are cropped away and only the central
+   * viewport (right edge 96% keeps a 4% scrollbar strip out as well) is scored.
+   */
+  const val MEDIA_LEFT_RATIO = 0.18f
+  const val MEDIA_RIGHT_RATIO = 0.96f
+  const val MEDIA_TOP_RATIO = 0.14f
+  const val MEDIA_BOTTOM_RATIO = 0.88f
+
+  /**
    * Stage 2 gate: a tile needs at least one of these before NudeNet runs on it. Pure text
    * and UI tiles stay at zero, so a chat screen costs one stage 1 run and nothing else.
    */
@@ -54,15 +70,26 @@ object AiCascadeConfig {
   const val STAGE2_INPUT_SIZE = 320
 
   /**
-   * NudeNet box filter: only a detection smaller than 6% of the crop side (19 px of 320)
-   * is an icon or sticker. Real 18+ thumbnails and photos are kept, no matter how small.
+   * NudeNet box filter: a detection narrower or shorter than 18% of the crop side (58 px of
+   * 320) or smaller than 4% of the crop area is an icon, emoji or a circular avatar, not
+   * media. Only a substantial exposed-body region counts, which is what a video / post
+   * shows and a profile picture never does.
    */
-  const val MIN_NUDE_BOX_RATIO = 0.06f
+  const val MIN_NUDE_BOX_RATIO = 0.18f
+  const val MIN_NUDE_BOX_AREA_RATIO = 0.04f
 
   /**
-   * A tile is a positive (18+) screen when any of these is reached. One positive frame is
-   * enough: waiting for a second screen misses every short clip and fast scroll, because
-   * the next frame is already a normal chat screen by the time it would have confirmed.
+   * Consecutive positive frames needed before the block screen appears. One frame is too
+   * jumpy for a chat list (a small thumbnail scrolled past, a video preview): two frames
+   * mean the content was really on screen for about 1.5–2 s, while a playing video or an
+   * opened 18+ post still blocks within two seconds.
+   */
+  const val CONFIRM_FRAMES = 2
+
+  /**
+   * A tile is a positive (18+) screen when any of these is reached. A positive tile is
+   * counted per frame, and [CONFIRM_FRAMES] positive frames in a row are what closes the
+   * app, so one stray tile on a chat list cannot block on its own.
    */
   const val POSITIVE_STAGE1_COMBINED = 0.38f
   const val POSITIVE_STAGE1_EXPLICIT = 0.20f
