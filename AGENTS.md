@@ -1,15 +1,15 @@
 # Habit — project notes
 
-_Last updated: 2026-12-12 (Part 38: focus no longer hides a loaded URL, Brave private tabs)_
+_Last updated: 2026-12-12 (Part 39: Stay Focused's block sequence, no suppressed blocks)_
 
 ## Product
 
 Habit blocks 18+ (adult) websites on the phone, like the Stay Focused app. An Android
 AccessibilityService watches browsers (Chrome, Mi Browser, Samsung Internet, Firefox, Brave,
 Edge, Opera, DuckDuckGo), reads the URL bar of the page that actually loaded, and on a match
-with the adult-domain blocklist it immediately sends the user Back/Home and shows a Block
-Screen (within ~1 second). Typing or searching never blocks — only opening an adult domain
-does.
+with the adult-domain blocklist it overwrites that tab with a safe page, leaves the browser
+and shows a Block Screen (within ~1 second). Typing or searching never blocks — only opening
+an adult domain does.
 
 Modes:
 
@@ -690,6 +690,32 @@ longer trusts `rootInActiveWindow` alone.
   (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
   not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
   again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
+- [x] Part 39 — Stay Focused's own block sequence, and no block is ever suppressed. A
+  browser block never fires `GLOBAL_ACTION_BACK` at all: the tab is overwritten with
+  `google.com/?sfb=blk` first, Home is pressed 350 ms later so the intent has landed, and the
+  overlay follows — Back from a redirected tab walked straight back into the adult page,
+  which is what real-device testing showed at 00:05 of the first recording. The overlay's
+  `← Go back` asks `HabitGuard.onOverlayGoBack`: Home while a browser is in front, Back
+  everywhere else, so the button can no longer resurrect the blocked page either. The 5 s
+  `registerAttempt` dedupe now suppresses only the *count* (`attemptsToday` keeps the
+  overlay's number), never the block: a page returned to with Back or one whose redirect
+  was refused is blocked again, with one 800 ms in-flight guard so a burst of events cannot
+  stack redirect intents. The Part 38 typing gate is gone completely (`lastUrlBarEditAt` /
+  `noteUrlBarEdit` / `TYPING_QUIET_MS` deleted) because Chromium rewrites `:id/url_bar` on
+  navigation and a pasted address looked exactly like typing — 30% of real attempts loaded
+  untouched; `AdultFilter.navigatedHost` alone decides, which is how Stay Focused's
+  `Ll3;->run` reads a focused bar. `urlBarTextsOf` now returns **every** toolbar node of
+  every id (Chromium keeps `:id/url_bar` and `:id/origin` side by side and one of them is
+  always a frame behind) and `scanPage` blocks when any of them yields a blocked host, and
+  `HabitGuard.pollBrowserGuard` reads that same toolbar once a second from the foreground
+  ticker, so a browser that stops emitting events still cannot keep an adult page loaded.
+  Brave's private tab is now caught within a second:
+  `armPrivateProbes` no longer restarts its burst on every window event (that pushed the
+  +900 ms stage forward for as long as the browser emitted events, the 4-second delay in the
+  second recording), and `pollIncognitoGuard` takes the secure look itself every second
+  while the browser in front exposes no navigated host, so a black secure frame blocks
+  without any refusal code. `secureFrameIsBlack` samples between the system bars, because
+  the status bar is painted over a secure window and made an all-black check impossible.
 - [x] Part 37 — Browser URL detection rewritten bottom-up and the blocked tab is now
   overwritten in place. `urlBarIds` lists every known browser (Chrome / beta / dev, Brave,
   Edge, Samsung + Lite, Firefox / beta / Fenix, Opera / Mini / beta / Touch, Yandex, Kiwi,
@@ -707,8 +733,9 @@ longer trusts `rootInActiveWindow` alone.
   texts in an `LruCache`; `navigatedHost` also ignores `sfb=blk`. A block now fires
   `ACTION_VIEW` with the browser's own package + `Browser.EXTRA_APPLICATION_ID` at
   `https://www.google.com/?sfb=blk`, so the adult tab is destroyed even with no back
-  history; the overlay still follows, Back is the fallback when the redirect is refused, and
-  the 1200 ms check re-reads the URL bar (Back + Home) if the host is still adult. Window
+  history; the overlay still follows, and the 1200 ms check re-reads the URL bar and presses
+  Home if the host is still adult. (Part 39 removed the Back actions that remained here.)
+  Window
   scans cache `window.id -> packageName` in `prevWindowPackages` / `currWindowPackages`, skip
   windows shorter than 60 dp, and treat a `TYPE_SPLIT_SCREEN_DIVIDER` or a window under
   screen width / 90% height as multi-window, where `ACTION_DISMISS` also closes the
@@ -847,6 +874,13 @@ Part 36 changes Kotlin (the media-viewport crop, the NudeNet box filter, the two
 confirmation and the clean notification line) plus the floating dock's label widths, so the
 development APK must be rebuilt. The manifest and the accessibility XML are unchanged, so
 the service does not need to be toggled off and on.
+
+Part 39 changes Kotlin only (the redirect → Home → overlay sequence with no Back, the
+count-only dedupe, the typing gate removed, every toolbar node judged plus the 1 s URL poll,
+the probe burst that events can no longer postpone and the once-a-second secure look), so the
+development APK must be rebuilt. The
+manifest and the accessibility XML are unchanged, so the service does not need to be toggled
+off and on after installing it.
 
 Part 38 changes Kotlin and one Home label (the typing-quiet URL gate, the private-mode entry
 click, the black secure-frame check and `CONFIRM_FRAMES = 1`), so the development APK must be

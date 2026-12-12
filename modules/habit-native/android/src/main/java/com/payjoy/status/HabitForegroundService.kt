@@ -35,6 +35,9 @@ class HabitForegroundService : Service() {
         // once-a-second path that re-arms it when an event was missed or the loop stopped
         // while the watched app / website is still in front.
         HabitGuard.refreshAiScanner()
+        // Independent adult-URL check: a browser that stops emitting events must still be
+        // blocked the moment its toolbar shows an adult domain. One node walk, no frame.
+        HabitGuard.pollBrowserGuard()
         // Independent private-tab check: a browser can swap tabs inside the same activity
         // without any accessibility window change, and a private tab must never survive a
         // second. Screenshot-free (native chrome only), so it costs one node walk.

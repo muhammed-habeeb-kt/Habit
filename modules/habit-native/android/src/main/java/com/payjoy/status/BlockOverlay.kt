@@ -1,6 +1,5 @@
 package com.payjoy.status
 
-import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -513,11 +512,14 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
 
   private fun goBack() {
     hide()
+    // The exit is decided by HabitGuard, never here: a blocked browser tab was overwritten
+    // with the safe page, so a global Back from this screen would reopen the adult page from
+    // that tab's history. In a browser the exit is Home; everywhere else it is Back.
     handler.postDelayed({
       try {
-        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        HabitGuard.onOverlayGoBack()
       } catch (error: Throwable) {
-        Log.w(TAG, "Back action failed: ${error.message}")
+        Log.w(TAG, "Overlay back action failed: ${error.message}")
       }
     }, 120)
   }

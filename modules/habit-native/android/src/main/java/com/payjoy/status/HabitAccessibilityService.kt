@@ -22,24 +22,16 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
-import androidx.core.content.ContextCompat
-
-/**
+import androidx.core.content.ContextCompat/**
  * Watches browser windows and blocks adult pages.
  *
- * Only the URL bar of a page that actually loaded is read for the adult filter, and a
- * private tab is caught from browser chrome labels and native view ids — never from a
- * screenshot. Nothing is stored except a per-day counter.
+ * Only the URL bar of the page a browser actually navigated to is read, focused or not, and
+ * a private tab has no such address at all, which is why the private-tab guard is separate:
+ * browser-chrome labels, native private view ids and one secure-window probe. The URL path
+ * never takes a screenshot, and nothing is stored except a per-day counter.
  */
 class HabitAccessibilityService : AccessibilityService() {
   private var lastScanAt = 0L
-  /**
-   * When the user last typed into a browser's own address / search bar. Only a *live*
-   * keystroke may suppress the adult scan: Chromium keeps `:id/url_bar` focused after Enter,
-   * so a focus-based typing check hid every navigated adult page (Brave, Chrome) and nothing
-   * ever blocked.
-   */
-  @Volatile private var lastUrlBarEditAt = 0L
   /**
    * Every browser installed on the phone, discovered through PackageManager instead of a
    * hardcoded list, so Brave, DuckDuckGo, Vivaldi, Kiwi, UC, Tor and anything else that
@@ -94,6 +86,9 @@ class HabitAccessibilityService : AccessibilityService() {
   private val privateProbeHandler = Handler(Looper.getMainLooper())
   private var probeGeneration = 0
   private var lastProbeAt = 0L
+  /** Browser of the live probe burst and when it was armed, so events cannot restart it. */
+  @Volatile private var probeArmedPackage: String? = null
+  @Volatile private var probeArmedAt = 0L
   /**
    * True once a browser frame was captured successfully in this service session. HyperOS
    * refuses a secure window with error 2 — the same code Android returns when Habit has no
@@ -164,13 +159,6 @@ class HabitAccessibilityService : AccessibilityService() {
     // Remember (or forget) which browser is in front before anything else: a private
     // window can hide its accessibility root, and the watchdog still has to probe it.
     noteBrowserFront(pkg)
-
-    // A keystroke in the browser's own address bar is the only thing that may pause the page
-    // scan, and only for a moment (see scanPage). It is recorded here, before the scene
-    // throttles below, so no event is ever lost.
-    if (safeEvent.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && isBrowserPackage(pkg)) {
-      noteUrlBarEdit(safeEvent)
-    }
 
     // Any app that is not a browser is a safe place to prove the screenshot capability: a
     // browser may already be a private (secure) window, which can never prove anything.
@@ -490,25 +478,6 @@ class HabitAccessibilityService : AccessibilityService() {
     return label in PRIVATE_ENTRY_LABELS
   }
 
-  /** True for a keystroke in the browser's own address / search bar, not in page content. */
-  private fun noteUrlBarEdit(event: AccessibilityEvent) {
-    val source = try {
-      event.source
-    } catch (error: Throwable) {
-      null
-    } ?: return
-    val className = try {
-      source.className?.toString() ?: ""
-    } catch (error: Throwable) {
-      ""
-    }
-    if (!className.contains("EditText", ignoreCase = true)) return
-    // A search box, a comment field or a login form inside the page is page content: typing
-    // there can never be the user composing an address, so it must not pause protection.
-    if (insideWebView(source)) return
-    lastUrlBarEditAt = SystemClock.elapsedRealtime()
-  }
-
   /** True when the tap landed in a WebView / GeckoView, i.e. on the page itself. */
   private fun isPageTap(event: AccessibilityEvent): Boolean {
     val source = try {
@@ -659,6 +628,8 @@ class HabitAccessibilityService : AccessibilityService() {
 
   private fun stopPrivateProbes() {
     probeGeneration += 1
+    probeArmedPackage = null
+    probeArmedAt = 0L
     privateProbeHandler.removeCallbacksAndMessages(null)
   }
 
@@ -670,7 +641,17 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun armPrivateProbes(pkg: String, stages: LongArray) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+    // Opening a private tab emits a stream of window-state, windows-changed and chrome-click
+    // events. Restarting the burst on each of them pushed the +900 ms stage forward for as
+    // long as the stream lasted, which is how Brave's private page stayed on screen for four
+    // seconds and only blocked after the user left the browser. A burst that is already
+    // queued for this browser therefore keeps its own schedule, and a fresh one is armed
+    // once it has run out (or the browser in front changed).
+    val now = SystemClock.elapsedRealtime()
+    if (pkg == probeArmedPackage && now - probeArmedAt < PROBE_BURST_MS) return
     stopPrivateProbes()
+    probeArmedPackage = pkg
+    probeArmedAt = now
     val generation = probeGeneration
     for (delay in stages) {
       privateProbeHandler.postDelayed({
@@ -856,8 +837,9 @@ class HabitAccessibilityService : AccessibilityService() {
    *
    * The frame is copied, sampled on a fixed grid and released in a `finally` block, so the
    * hardware buffer never leaks and no pixel is kept: only the yes / no answer leaves this
-   * method. A single bright pixel anywhere (status bar clock, toolbar, page content) answers
-   * false, which is why a dark-mode page or a letterboxed video is never mistaken for one.
+   * method. The grid covers the whole width between the system bars, so a single painted
+   * pixel anywhere in the page area (text, toolbar, image, video) answers false, which is
+   * why a dark-mode page or a letterboxed video is never mistaken for a secure window.
    */
   private fun secureFrameIsBlack(screenshot: ScreenshotResult): Boolean {
     var bitmap: Bitmap? = null
@@ -867,10 +849,16 @@ class HabitAccessibilityService : AccessibilityService() {
       val width = bitmap.width
       val height = bitmap.height
       if (width <= 0 || height <= 0) return false
+      // The status bar and the navigation bar are drawn by the system even over a secure
+      // window, so the band between them is what is sampled: a private tab paints nothing
+      // there at all, while any real page or a letterboxed video paints content in it.
+      val top = (height * BLACK_FRAME_TOP_RATIO).toInt()
+      val bottom = (height * (1f - BLACK_FRAME_BOTTOM_RATIO)).toInt().coerceAtMost(height)
+      if (bottom - top < BLACK_FRAME_SAMPLES) return false
       val stepX = maxOf(1, width / BLACK_FRAME_SAMPLES)
-      val stepY = maxOf(1, height / BLACK_FRAME_SAMPLES)
-      var y = 0
-      while (y < height) {
+      val stepY = maxOf(1, (bottom - top) / BLACK_FRAME_SAMPLES)
+      var y = top
+      while (y < bottom) {
         var x = 0
         while (x < width) {
           val pixel = bitmap.getPixel(x, y)
@@ -985,10 +973,27 @@ class HabitAccessibilityService : AccessibilityService() {
         if (browserOnScreen(pkg)) blockPrivateTab()
         return
       }
-      scanPrivateModeWindows(pkg)
+      if (scanPrivateModeWindows(pkg)) return
+      // A private tab is also the one browser state that shows no address: its toolbar is
+      // empty and, on HyperOS, its frame captures as pure black instead of being refused.
+      // So while the browser in front exposes no navigated host, the poll takes that one
+      // look itself, once a second, instead of waiting for a refusal code that this device
+      // never sends. A normal page always shows its host, which is why ordinary browsing
+      // costs no screenshot at all here, and a watched website keeps the capture quota for
+      // the AI cascade.
+      if (currentNavigatedHost(pkg) == null && !AiVisualScanner.isRunningForPackage(pkg)) {
+        probeSecureBrowserWindow(pkg)
+      }
     } catch (error: Throwable) {
       Log.w(TAG, "Incognito poll failed: ${error.message}")
     }
+  }
+
+  /** True while a browser owns the screen; the block screen's Back action needs to know. */
+  fun browserInFront(): Boolean = try {
+    foregroundPackage()?.let { isBrowserPackage(it) } == true
+  } catch (error: Throwable) {
+    false
   }
 
   /** True when [pkg] owns the focused window, or a real window of its own, right now. */
@@ -1331,7 +1336,7 @@ class HabitAccessibilityService : AccessibilityService() {
     } catch (error: Throwable) {
       null
     }
-    urlBarTextOf(active, pkg)?.let { text -> if (text !in texts) texts.add(text) }
+    for (text in urlBarTextsOf(active, pkg)) if (text !in texts) texts.add(text)
     try {
       currentWindowList()?.forEach { window ->
         if (isTinyWindow(window)) return@forEach
@@ -1346,7 +1351,7 @@ class HabitAccessibilityService : AccessibilityService() {
           null
         } ?: return@forEach
         if (rootPackage != pkg) return@forEach
-        urlBarTextOf(root, pkg)?.let { text -> if (text !in texts) texts.add(text) }
+        for (text in urlBarTextsOf(root, pkg)) if (text !in texts) texts.add(text)
       }
     } catch (error: Throwable) {
       Log.w(TAG, "browser window list unavailable: ${error.message}")
@@ -1389,13 +1394,21 @@ class HabitAccessibilityService : AccessibilityService() {
 
   /** URL-bar host of one browser window root (the active one, or a split/floating one). */
   private fun browserHostFor(root: AccessibilityNodeInfo?, pkg: String): String? =
-    urlBarTextOf(root, pkg)?.let { text -> AdultFilter.hostOf(text) }
+    urlBarTextsOf(root, pkg).firstNotNullOfOrNull { text -> AdultFilter.hostOf(text) }
 
-  /** Visible text of one browser window's URL bar, or null while it is empty or hidden. */
-  private fun urlBarTextOf(root: AccessibilityNodeInfo?, pkg: String): String? {
-    if (root == null) return null
-    if (root.packageName?.toString() != pkg) return null
-
+  /**
+   * Every visible URL text of one browser window's toolbar, in id order.
+   *
+   * Stay Focused's own reader collects all of them instead of stopping at the first, and
+   * that matters: Chromium keeps the editable `:id/url_bar` and the read-only `:id/origin`
+   * side by side, and during a navigation one of them already shows the new address while
+   * the other still holds the previous page. Reading every node of every id is what makes a
+   * committed adult address impossible to miss, whichever of them carries it.
+   */
+  private fun urlBarTextsOf(root: AccessibilityNodeInfo?, pkg: String): List<String> {
+    if (root == null) return emptyList()
+    if (root.packageName?.toString() != pkg) return emptyList()
+    val texts = ArrayList<String>(4)
     for (viewId in urlBarIds(pkg)) {
       val nodes = try {
         root.findAccessibilityNodeInfosByViewId(viewId)
@@ -1404,7 +1417,7 @@ class HabitAccessibilityService : AccessibilityService() {
       }
       for (node in nodes.orEmpty()) {
         val text = extractTextFromUrlNode(node, viewId)
-        if (!text.isNullOrBlank()) return text
+        if (!text.isNullOrBlank() && text !in texts) texts.add(text)
       }
     }
     // Every installed browser is guarded, but only the known packages have a resource id
@@ -1412,7 +1425,8 @@ class HabitAccessibilityService : AccessibilityService() {
     // only editable node in the browser's own top bar, so it is found directly there — which
     // is what lets a watched website arm the AI scanner in Vivaldi, Kiwi, UC, Opera GX or a
     // renamed Chrome build instead of scanning nothing at all.
-    return genericUrlBarText(root)
+    if (texts.isEmpty()) genericUrlBarText(root)?.let { texts.add(it) }
+    return texts
   }
 
   /**
@@ -2113,41 +2127,70 @@ class HabitAccessibilityService : AccessibilityService() {
   /**
    * Adult-domain check for the browser page in front.
    *
-   * Only the URL bar of a page that actually loaded is read, and only while it is neither
-   * focused nor changing. Nothing else is ever matched: not the event text, not the window
-   * title, not the page's own words. Typing "xhamster" into Chrome's bar, finishing
-   * "xhamster.com" before pressing enter, or searching "xhamster 2025 most viewed video"
-   * on google.com therefore never blocks; opening the adult domain itself does.
+   * Only the URL bar is read, focused or not. Nothing else is ever matched: not the event
+   * text, not the window title, not the page's own words. `AdultFilter.navigatedHost` is
+   * what keeps a search query harmless — a bar holding whitespace is a query, and a bar
+   * holding a bare word or a half-typed host yields no host at all — while the committed
+   * address of an adult domain blocks the moment it appears, however it got there.
    */
   private fun scanPage(pkg: String, event: AccessibilityEvent) {
     if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
-    // Typing never blocks, but *focus* no longer does: Chromium leaves `:id/url_bar` focused
-    // after Enter (and keeps the node focused while the page loads), so the old focus check
-    // swallowed the very navigation it had to catch — Brave loaded xhamster.com with the
-    // address bar focused and nothing happened. Only a keystroke in the last
-    // [TYPING_QUIET_MS] pauses the scan; once the user stops typing, a URL bar that shows a
-    // blocked host is a page that was really opened.
-    if (SystemClock.elapsedRealtime() - lastUrlBarEditAt < TYPING_QUIET_MS) return
+    // Nothing about focus, typing or the page's own state suppresses this scan. Stay
+    // Focused reads the focused address bar exactly like an unfocused one, and the only
+    // judgement is `AdultFilter.navigatedHost`: a bare word, a half-typed host or a search
+    // query with whitespace in it never yields a host, while a committed address does —
+    // whether it was typed, pasted, picked from an autocomplete row, reached by a link, a
+    // tab switch or Back. A timed "typing" pause is what let pasted and submitted URLs
+    // load untouched, so there is none.
     // Bottom-up first: the event itself usually originates at the URL bar, which is the only
     // reliable way to read a Compose toolbar, and a window-root walk is the fallback when
     // the event came from WebView content (source pruned, the bar lives on another branch).
     val hit = findUrlNodeBottomUp(event.source, urlBarIds(pkg))
     val eventText = hit?.let { (node, viewId) -> extractTextFromUrlNode(node, viewId) }
-    val host = currentNavigatedHost(pkg, eventText) ?: return
-    if (!AdultFilter.isAdultHost(host)) return
+    // Every toolbar node is judged, not just the first one that parses: one stale node must
+    // never hide the address the other one already shows.
+    val host = browserUrlBarTexts(pkg, eventText)
+      .mapNotNull { text -> AdultFilter.navigatedHost(text) }
+      .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
+      ?: return
     // The browser package rides along so the block can overwrite that tab in place.
     HabitGuard.onBlockedHost(this, host, pkg)
   }
 
   /**
+   * The once-a-second adult-URL check, independent of accessibility events.
+   *
+   * A browser normally emits an event for every navigation, and [scanPage] reacts to them.
+   * This is the safety net for the case where it does not (a renderer that goes quiet, a
+   * restored tab, a dropped event while the phone was busy): the toolbar of the browser in
+   * front is read on the same rhythm as the AI cascade and the private-tab poll, so an adult
+   * domain cannot stay loaded for more than about a second. One node walk, no screenshot.
+   */
+  fun pollBrowserGuard() {
+    try {
+      if (!HabitStore.state(this).protectionEnabled) return
+      val pkg = foregroundPackage() ?: return
+      if (!isBrowserPackage(pkg)) return
+      val host = browserUrlBarTexts(pkg)
+        .mapNotNull { text -> AdultFilter.navigatedHost(text) }
+        .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
+        ?: return
+      HabitGuard.onBlockedHost(this, host, pkg)
+    } catch (error: Throwable) {
+      Log.w(TAG, "Browser URL poll failed: ${error.message}")
+    }
+  }
+
+  /**
    * True while the browser in front still shows an adult domain in its URL bar. Used by the
-   * block flow to fall back to Home when Back did not leave the page.
+   * block flow to escape to Home when the page survived the block sequence.
    */
   fun stillOnAdultHost(): Boolean {
     val pkg = foregroundPackage() ?: return false
     if (!isBrowserPackage(pkg)) return false
-    val host = currentNavigatedHost(pkg) ?: return false
-    return AdultFilter.isAdultHost(host)
+    return browserUrlBarTexts(pkg)
+      .mapNotNull { text -> AdultFilter.navigatedHost(text) }
+      .any { host -> AdultFilter.isAdultHost(host) }
   }
 
   /**
@@ -2160,12 +2203,12 @@ class HabitAccessibilityService : AccessibilityService() {
    * `contentDescription`, which [extractTextFromUrlNode] reads.
    *
    * A browser discovered through PackageManager gets the generic ids below, and
-   * [urlBarTextOf] still falls back to [genericUrlBarText] when none of them exist.
+   * [urlBarTextsOf] still falls back to [genericUrlBarText] when none of them exist.
    */
   private fun urlBarIds(pkg: String): List<String> = when (pkg) {
     "com.android.chrome" -> listOf(
-      // The editable bar first: `:id/origin` is a status TextView that can still hold the
-      // previous page's host while a new one loads, and it must never win the search.
+      // The editable bar first, then the read-only origin: both are read, but the editable
+      // one is the address the user is looking at.
       "com.android.chrome:id/url_bar",
       "com.android.chrome:id/url_bar_amphibian",
       "com.android.chrome:id/origin",
@@ -2318,6 +2361,11 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val SCREENSHOT_MIN_GAP_MS = 1_150L
     /** Second look after a block, in case Back + Home did not leave the private tab. */
     private const val FOLLOW_UP_PROBE_MS = 1_200L
+    /**
+     * How long one staged burst lasts (last stage 3 200 ms + slack). A browser that keeps
+     * emitting events keeps the burst it already has instead of postponing it forever.
+     */
+    private const val PROBE_BURST_MS = 3_600L
     /** Delay before proving the screenshot capability once the service connects. */
     private const val SERVICE_CONNECT_PROOF_MS = 800L
     /** How often a refused capability proof is retried, so it never costs a frame per event. */
@@ -2334,6 +2382,9 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val BLACK_FRAME_SAMPLES = 40
     /** A channel above this is paint, not the black of a secure window. */
     private const val BLACK_FRAME_MAX_CHANNEL = 2
+    /** Status-bar / navigation-bar share skipped by [secureFrameIsBlack]. */
+    private const val BLACK_FRAME_TOP_RATIO = 0.12f
+    private const val BLACK_FRAME_BOTTOM_RATIO = 0.08f
 
     /**
      * Overlay packages that are never treated as a different foreground app: the system UI
@@ -2392,9 +2443,6 @@ class HabitAccessibilityService : AccessibilityService() {
 
     /** Ancestors read above a tapped node to find the menu row it belongs to. */
     private const val PRIVATE_CLICK_LEVELS = 2
-
-    /** How long a keystroke in a browser's address bar pauses the adult page scan. */
-    private const val TYPING_QUIET_MS = 1_500L
 
     /**
      * Native private-mode views, verified on-device with Chrome and Brave. They exist only
