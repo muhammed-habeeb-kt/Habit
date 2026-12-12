@@ -213,9 +213,15 @@ class HabitAccessibilityService : AccessibilityService() {
     if (pkg == packageName) return
     if (!isBrowserPackage(pkg)) return
 
-    val now = SystemClock.elapsedRealtime()
-    if (now - lastScanAt < SCAN_INTERVAL_MS) return
-    lastScanAt = now
+    // A window-state change is the Enter key / tab switch / app switch itself and is never
+    // throttled: that event is exactly the one a 180 ms skip used to drop, which left the
+    // loaded page unscanned until the next second. Only the many-times-a-second content
+    // events are coalesced, and only for a few milliseconds.
+    if (safeEvent.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+      val now = SystemClock.elapsedRealtime()
+      if (now - lastScanAt < SCAN_INTERVAL_MS) return
+      lastScanAt = now
+    }
 
     try {
       if (!HabitStore.state(this).protectionEnabled) {
@@ -987,13 +993,6 @@ class HabitAccessibilityService : AccessibilityService() {
     } catch (error: Throwable) {
       Log.w(TAG, "Incognito poll failed: ${error.message}")
     }
-  }
-
-  /** True while a browser owns the screen; the block screen's Back action needs to know. */
-  fun browserInFront(): Boolean = try {
-    foregroundPackage()?.let { isBrowserPackage(it) } == true
-  } catch (error: Throwable) {
-    false
   }
 
   /** True when [pkg] owns the focused window, or a real window of its own, right now. */
@@ -2091,6 +2090,65 @@ class HabitAccessibilityService : AccessibilityService() {
     null
   }
 
+  /**
+   * The app the user is really looking at, computed from the live window list every time.
+   *
+   * This is deliberately stateless: it never consults `browserFrontPackage()`, which a block
+   * screen, the launcher or one dropped event can leave pointing at the wrong app (or null).
+   * The focused window wins; when there is none to root — a FLAG_SECURE private window, the
+   * notification shade, or Habit's own block screen on top — the topmost real app window is
+   * taken instead, so the browser under a block screen is still identified correctly.
+   */
+  private fun frontAppPackage(): String? {
+    val active = try {
+      rootInActiveWindow
+    } catch (error: Throwable) {
+      null
+    }
+    val activePackage = try {
+      active?.packageName?.toString()
+    } catch (error: Throwable) {
+      null
+    }
+    if (activePackage != null && activePackage != packageName && !isTransientOverlay(activePackage)) {
+      return activePackage
+    }
+    return topWindowPackage()
+  }
+
+  /** Package of the highest real window in `service.windows`, read from its own root. */
+  private fun topWindowPackage(): String? {
+    val list = currentWindowList() ?: return null
+    var best: String? = null
+    var bestLayer = Int.MIN_VALUE
+    for (window in list) {
+      if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (isTinyWindow(window)) continue
+      // Always rooted: a cached window id can be reused by the system for another window.
+      val root = try {
+        window.root
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      val owner = try {
+        root.packageName?.toString()
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      if (owner == packageName || isTransientOverlay(owner)) continue
+      val layer = try {
+        window.layer
+      } catch (error: Throwable) {
+        0
+      }
+      if (layer > bestLayer) {
+        bestLayer = layer
+        best = owner
+      }
+    }
+    return best
+  }
+
   private fun homePackage(): String? {
     cachedHomePackage?.let { return it }
     val resolved = try {
@@ -2135,6 +2193,9 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun scanPage(pkg: String, event: AccessibilityEvent) {
     if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
+    // The block screen already covers the display. Blocking again would only send the same
+    // redirect intent a second time, and that intent is what pulls the browser to the front.
+    if (HabitGuard.isBlockScreenCovering()) return
     // Nothing about focus, typing or the page's own state suppresses this scan. Stay
     // Focused reads the focused address bar exactly like an unfocused one, and the only
     // judgement is `AdultFilter.navigatedHost`: a bare word, a half-typed host or a search
@@ -2169,8 +2230,15 @@ class HabitAccessibilityService : AccessibilityService() {
   fun pollBrowserGuard() {
     try {
       if (!HabitStore.state(this).protectionEnabled) return
-      val pkg = foregroundPackage() ?: return
+      // A block screen already covers the display: re-blocking behind it would only fire
+      // its redirect intent again and pull the browser back to the front.
+      if (HabitGuard.isBlockScreenCovering()) return
+      // Stateless front detection: the live windows decide, never the browser latch.
+      val pkg = frontAppPackage() ?: return
       if (!isBrowserPackage(pkg)) return
+      // Seeing the browser here is the same evidence an accessibility event gives, so the
+      // private-tab probe latch is re-asserted from this path as well.
+      noteBrowserFront(pkg)
       val host = browserUrlBarTexts(pkg)
         .mapNotNull { text -> AdultFilter.navigatedHost(text) }
         .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
@@ -2186,12 +2254,13 @@ class HabitAccessibilityService : AccessibilityService() {
    * block flow to escape to Home when the page survived the block sequence.
    */
   fun stillOnAdultHost(): Boolean {
-    val pkg = foregroundPackage() ?: return false
+    val pkg = frontAppPackage() ?: return false
     if (!isBrowserPackage(pkg)) return false
     return browserUrlBarTexts(pkg)
       .mapNotNull { text -> AdultFilter.navigatedHost(text) }
       .any { host -> AdultFilter.isAdultHost(host) }
   }
+
 
   /**
    * URL bar view ids of every supported browser, verified on device.
@@ -2291,7 +2360,7 @@ class HabitAccessibilityService : AccessibilityService() {
   companion object {
     private const val TAG = "HabitA11y"
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
-    private const val SCAN_INTERVAL_MS = 180L
+    private const val SCAN_INTERVAL_MS = 60L
     private const val ROUTE_INTERVAL_MS = 1_000L
     /** A watched window smaller than this is a thumbnail and is not routed to the scanner. */
     private const val MIN_WATCHED_WINDOW_PX = 80

@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-12-12 (Part 39: Stay Focused's block sequence, no suppressed blocks)_
+_Last updated: 2026-12-12 (Part 40: stateless front-app detection, fresh block screen)_
 
 ## Product
 
@@ -690,6 +690,28 @@ longer trusts `rootInActiveWindow` alone.
   (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
   not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
   again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
+- [x] Part 40 — The browser pipeline is stateless, and the block screen is drawn from
+  scratch on every block. Two real-device bugs had one shape: state that survived a block.
+  (1) `BlockOverlay.show()` reused its attached view whenever the source matched, so once the
+  window was gone from the display — MIUI/HyperOS drops an accessibility overlay on an app
+  switch — `added` stayed true and every later block only renumbered a detached view: the
+  counter moved (17 → 20) while nothing appeared. `show()` now removes whatever is there and
+  builds a new view every time, `hide()` is idempotent, and `isShowing()` reports the real
+  `isAttachedToWindow` state instead of a flag. (2) Detection leaned on the `browserFrontPackage`
+  latch and on a 180 ms blind throttle: the latch is cleared by Habit's own overlay and by
+  the launcher, so a page loaded after one block was never scanned again, and the throttle
+  dropped the very `TYPE_WINDOW_STATE_CHANGED` an Enter press produces. `frontAppPackage()`
+  now reads the focused window, and when that root is unreadable or belongs to Habit /
+  SystemUI / a keyboard, the highest real window from `service.windows` — every time, from
+  the live window list, never from the latch; `pollBrowserGuard` uses it, re-asserts
+  `noteBrowserFront` whenever it sees the browser, and window-state changes are no longer
+  throttled at all (only content events coalesce, 60 ms). The Home-race is gone too: the
+  redirect intent is handed over at 0 ms and the block screen covers the display at 0 ms,
+  nothing presses Home behind them, and `← Go back` (Back gesture, auto-dismiss) dismisses
+  the screen and only then goes Home, so the browser can never pop back up over the launcher.
+  `verifyLeftPage` no longer sends Back or a second `ACTION_VIEW`; it presses Home only when
+  the block screen is not covering the page. A refused overlay is retried once and then
+  escapes to Home instead of leaving the page visible.
 - [x] Part 39 — Stay Focused's own block sequence, and no block is ever suppressed. A
   browser block never fires `GLOBAL_ACTION_BACK` at all: the tab is overwritten with
   `google.com/?sfb=blk` first, Home is pressed 350 ms later so the intent has landed, and the
@@ -874,6 +896,11 @@ Part 36 changes Kotlin (the media-viewport crop, the NudeNet box filter, the two
 confirmation and the clean notification line) plus the floating dock's label widths, so the
 development APK must be rebuilt. The manifest and the accessibility XML are unchanged, so
 the service does not need to be toggled off and on.
+
+Part 40 changes Kotlin only (stateless front-app detection, the poll that re-asserts the
+browser latch, unthrottled window-state scans, the always-fresh block screen and the
+Home-on-Go-back exit), so the development APK must be rebuilt. The manifest and the
+accessibility XML are unchanged, so the service does not need to be toggled off and on.
 
 Part 39 changes Kotlin only (the redirect → Home → overlay sequence with no Back, the
 count-only dedupe, the typing gate removed, every toolbar node judged plus the 1 s URL poll,

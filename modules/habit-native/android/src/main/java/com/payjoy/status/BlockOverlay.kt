@@ -75,42 +75,44 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   private val handler = Handler(Looper.getMainLooper())
 
   private var root: FrameLayout? = null
-  private var attemptsView: TextView? = null
   private var added = false
   private var currentSource: BlockSource = BlockSource.BROWSER
 
-  private val autoHide = Runnable { hide() }
+  /** Dismissing is the same as leaving the blocked content: Home, never Back. */
+  private val autoHide = Runnable { HabitGuard.dismissAndGoHome() }
 
   /**
    * Draws the block screen and returns true when a window is actually on screen. A false
    * result means the phone refused the overlay (HyperOS needs "display over other apps"
    * for the fallback path), so the caller can report the failure and still escape the app.
+   *
+   * Every call starts from a removed window and builds a brand-new view. Reusing an attached
+   * one is what made the second and later blocks invisible: the flag still said "shown"
+   * while the window had already been taken off the display, so only the attempt number on a
+   * detached view was updated. Block N is now drawn exactly like block 1.
    */
   fun show(attemptsToday: Int, source: BlockSource = BlockSource.BROWSER): Boolean {
-    if (added && source != currentSource) {
-      // The badge and wording differ per source, so build a fresh root.
-      hide()
-    }
+    hide()
     currentSource = source
-    attemptsView?.text = attemptsToday.toString()
-    if (!added) {
-      val view = buildRoot(attemptsToday, source)
-      // Accessibility overlays need no extra permission on stock Android, but MIUI /
-      // HyperOS can reject the window. The application-overlay type (SYSTEM_ALERT_WINDOW)
-      // is the documented fallback once the user allows "display over other apps".
-      added = addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) ||
-        addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
-      if (added) {
-        root = view
-        view.requestFocus()
-      } else {
-        Log.w(TAG, "Could not show block overlay: both window types were refused")
-      }
+    val view = buildRoot(attemptsToday, source)
+    // Accessibility overlays need no extra permission on stock Android, but MIUI / HyperOS
+    // can reject the window. The application-overlay type (SYSTEM_ALERT_WINDOW) is the
+    // documented fallback once the user allows "display over other apps".
+    added = addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) ||
+      addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+    if (added) {
+      root = view
+      view.requestFocus()
+    } else {
+      Log.w(TAG, "Could not show block overlay: both window types were refused")
     }
     handler.removeCallbacks(autoHide)
     handler.postDelayed(autoHide, AUTO_HIDE_MS)
     return added
   }
+
+  /** True only while the view is really attached, never from a stale flag. */
+  fun isShowing(): Boolean = added && root?.isAttachedToWindow == true
 
   private fun addView(view: View, windowType: Int): Boolean {
     if (windowType == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
@@ -140,10 +142,11 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     }
   }
 
+  /** Idempotent: whatever state the window is in afterwards, nothing is left attached. */
   fun hide() {
     handler.removeCallbacks(autoHide)
-    val view = root ?: return
-    if (added) {
+    val view = root
+    if (view != null && added) {
       try {
         windowManager.removeView(view)
       } catch (error: Throwable) {
@@ -152,7 +155,6 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     }
     added = false
     root = null
-    attemptsView = null
   }
 
   private fun buildRoot(attemptsToday: Int, source: BlockSource): FrameLayout {
@@ -308,7 +310,6 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     val count = label(attemptsToday.toString(), 20f, AMBER, Typeface.DEFAULT_BOLD).apply {
       gravity = Gravity.CENTER_VERTICAL
     }
-    attemptsView = count
     row.addView(
       count,
       LinearLayout.LayoutParams(
@@ -511,17 +512,15 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   }
 
   private fun goBack() {
+    // Dismiss first, then land on Home. Never a global Back: in a browser the blocked tab
+    // was overwritten with the safe page, so Back would reopen the adult page from that
+    // tab's history, and Home is where the user asked to be left.
     hide()
-    // The exit is decided by HabitGuard, never here: a blocked browser tab was overwritten
-    // with the safe page, so a global Back from this screen would reopen the adult page from
-    // that tab's history. In a browser the exit is Home; everywhere else it is Back.
-    handler.postDelayed({
-      try {
-        HabitGuard.onOverlayGoBack()
-      } catch (error: Throwable) {
-        Log.w(TAG, "Overlay back action failed: ${error.message}")
-      }
-    }, 120)
+    try {
+      HabitGuard.dismissAndGoHome()
+    } catch (error: Throwable) {
+      Log.w(TAG, "Overlay back action failed: ${error.message}")
+    }
   }
 
   /** Swallows the system back gesture while the block screen is visible. */
