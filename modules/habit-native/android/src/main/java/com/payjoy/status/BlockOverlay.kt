@@ -92,6 +92,14 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
    * detached view was updated. Block N is now drawn exactly like block 1.
    */
   fun show(attemptsToday: Int, source: BlockSource = BlockSource.BROWSER): Boolean {
+    // Already on screen for this exact block: keep the window it has instead of tearing a
+    // painted screen down and re-adding it (a browser can emit several matching events a
+    // second). The attachment check is what makes this safe — a stale flag is never trusted.
+    if (isShowing() && source == currentSource) {
+      handler.removeCallbacks(autoHide)
+      handler.postDelayed(autoHide, AUTO_HIDE_MS)
+      return true
+    }
     hide()
     currentSource = source
     val view = buildRoot(attemptsToday, source)

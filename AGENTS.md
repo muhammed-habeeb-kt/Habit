@@ -1,15 +1,15 @@
 # Habit — project notes
 
-_Last updated: 2026-12-12 (Part 40: stateless front-app detection, fresh block screen)_
+_Last updated: 2026-12-12 (Part 41: Stay Focused's Back + Home block, worker-thread URL scan)_
 
 ## Product
 
 Habit blocks 18+ (adult) websites on the phone, like the Stay Focused app. An Android
 AccessibilityService watches browsers (Chrome, Mi Browser, Samsung Internet, Firefox, Brave,
 Edge, Opera, DuckDuckGo), reads the URL bar of the page that actually loaded, and on a match
-with the adult-domain blocklist it overwrites that tab with a safe page, leaves the browser
-and shows a Block Screen (within ~1 second). Typing or searching never blocks — only opening
-an adult domain does.
+with the adult-domain blocklist it presses Back and Home and shows a Block Screen (well under
+a second). Typing or searching never blocks — only a URL bar that holds an adult domain does,
+which includes Chromium's autocomplete of one.
 
 Modes:
 
@@ -690,6 +690,42 @@ longer trusts `rootInActiveWindow` alone.
   (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
   not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
   again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
+- [x] Part 41 — Ported Stay Focused's own pipeline from `11classess.dex` instead of
+  patching ours again. Read from the bytecode (`AccessibilityService->onAccessibilityEvent`,
+  `->c`, `->d`, `l3->run`, `l3->a/b/c`, `AppLaunchTrackerService->e`):
+  **1. The block is Back + Home, never a redirect.** `l3->run` ends with
+  `performGlobalAction(1)` then `performGlobalAction(2)`; there is no `ACTION_VIEW` and no
+  `sfb=blk` page anywhere in the DEX (`strings 11classess.dex | grep '.dex'`-style search for
+  it returns nothing). Our redirect opened `google.com/?sfb=blk` in a **new** tab (Brave
+  treats an `ACTION_VIEW` from another app as a fresh navigation), left the adult tab loaded
+  behind it, and the `+350 ms` Home raced that pending intent so the browser came back over
+  the launcher. `HabitGuard.showBlockScreen` now fires BACK then HOME for a browser block and
+  only then draws the screen; `sfb=blk` handling is deleted from `AdultFilter`.
+  **2. No suppressor at all.** Every window we had added — the 800 ms in-flight guard, the
+  “block screen is already covering” check, the 5 s settle window — is gone from
+  `onBlockedHost` and the scan path. Only the daily counter stays deduped. Stay Focused
+  blocks on every matching event, which is precisely why a tab switched back to is kicked
+  out again.
+  **3. The callback only enqueues, a worker scans.** `onAccessibilityEvent` copies the event
+  (`AccessibilityEvent.obtain`) into a bounded `LinkedBlockingQueue` and starts one
+  `habit-url-scan` thread; `urlScanLoop` takes one event, reads its source, scans and recycles
+  it. The 180 ms/60 ms throttle and `lastScanAt` are deleted — a dropped navigation event was
+  a page that loaded untouched. `TYPE_VIEW_TEXT_CHANGED` is scanned too, which is the only
+  event that arrives between Chromium's autocomplete (typing `x` shows `xhamster.com`) and the
+  Enter key.
+  **4. The URL read is `AccessibilityService->c`/`d`'s bottom-up search.** From `event.source`
+  it walks up to 60 ancestors, searching each ancestor's own view id and then its subtree with
+  `findAccessibilityNodeInfosByViewId` for every id of that browser, stopping dead at a
+  WebView — which is how the toolbar is found even when the event came from page content.
+  Text rules match the DEX: `:id/url_bar` cut at the first space, `ADDRESSBAR_URL_BOX` /
+  `composable_toolbar` from `contentDescription`, and a visible
+  `:id/location_bar_incognito_badge` is a private tab. `findUrlNodeBottomUp` previously
+  returned early on the first unusable candidate and is now the SF walk.
+  **5. Incognito:** the whole 8.7 MB DEX contains exactly one private-mode token —
+  `com.android.chrome:id/location_bar_incognito_badge`, which Stay Focused keeps in Chrome's
+  URL-bar id list. There is no screenshot, no sentence vocabulary and no watchdog in it, so
+  the badge id (already in our id list) stays the primary signal and our black-frame probe
+  remains the backstop for a private tab that navigated away from its new-tab page.
 - [x] Part 40 — The browser pipeline is stateless, and the block screen is drawn from
   scratch on every block. Two real-device bugs had one shape: state that survived a block.
   (1) `BlockOverlay.show()` reused its attached view whenever the source matched, so once the
@@ -896,6 +932,11 @@ Part 36 changes Kotlin (the media-viewport crop, the NudeNet box filter, the two
 confirmation and the clean notification line) plus the floating dock's label widths, so the
 development APK must be rebuilt. The manifest and the accessibility XML are unchanged, so
 the service does not need to be toggled off and on.
+
+Part 41 changes Kotlin only (Back + Home instead of the redirect, no block suppressors, the
+`habit-url-scan` worker with no throttle, the bottom-up SF URL search), so the development
+APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
+does not need to be toggled off and on.
 
 Part 40 changes Kotlin only (stateless front-app detection, the poll that re-asserts the
 browser latch, unthrottled window-state scans, the always-fresh block screen and the

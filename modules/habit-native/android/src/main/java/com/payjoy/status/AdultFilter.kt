@@ -22,9 +22,6 @@ object AdultFilter {
    */
   private const val LEFT_TO_RIGHT_MARK = "\u200E"
 
-  /** Marker of [HabitGuard.SAFE_REDIRECT_URL]; a tab sent there is already safe. */
-  private const val SAFE_REDIRECT_MARKER = "sfb=blk"
-
   /**
    * The address the URL bar is showing, anchored at the start of the text and requiring a
    * real TLD. A bare word, a search query or a sentence never matches, which is what keeps
@@ -130,9 +127,6 @@ object AdultFilter {
     // most viewed video"), so anything holding whitespace is a query rather than a
     // navigation target and can never block.
     if (text.any { it.isWhitespace() }) return null
-    // Habit's own safe redirect page must never be read as a navigation target, otherwise a
-    // redirected tab would keep re-triggering the block it just escaped.
-    if (text.contains(SAFE_REDIRECT_MARKER)) return null
     return hostOf(text)
   }
 

@@ -31,7 +31,12 @@ import androidx.core.content.ContextCompat/**
  * never takes a screenshot, and nothing is stored except a per-day counter.
  */
 class HabitAccessibilityService : AccessibilityService() {
-  private var lastScanAt = 0L
+  /**
+   * Browser events waiting for [urlScanWorker]. Bounded so a stuck worker can never grow the
+   * heap: the poll reads the live window every second regardless.
+   */
+  private val urlScanQueue = java.util.concurrent.LinkedBlockingQueue<AccessibilityEvent>(32)
+  @Volatile private var urlScanWorker: Thread? = null
   /**
    * Every browser installed on the phone, discovered through PackageManager instead of a
    * hardcoded list, so Brave, DuckDuckGo, Vivaldi, Kiwi, UC, Tor and anything else that
@@ -213,24 +218,84 @@ class HabitAccessibilityService : AccessibilityService() {
     if (pkg == packageName) return
     if (!isBrowserPackage(pkg)) return
 
-    // A window-state change is the Enter key / tab switch / app switch itself and is never
-    // throttled: that event is exactly the one a 180 ms skip used to drop, which left the
-    // loaded page unscanned until the next second. Only the many-times-a-second content
-    // events are coalesced, and only for a few milliseconds.
-    if (safeEvent.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-      val now = SystemClock.elapsedRealtime()
-      if (now - lastScanAt < SCAN_INTERVAL_MS) return
-      lastScanAt = now
-    }
+    // Stay Focused's structure: the callback only enqueues, a dedicated worker thread does
+    // every node read (`onAccessibilityEvent` -> LinkedBlockingQueue -> l3->run in
+    // 11classess.dex). Nothing is coalesced away here — a dropped navigation event is a page
+    // that loads untouched, which is exactly what real-device testing kept reproducing.
+    enqueueUrlScan(safeEvent)
+  }
 
-    try {
-      if (!HabitStore.state(this).protectionEnabled) {
-        HabitGuard.hideOverlay()
+  /**
+   * Queues one browser event for [urlScanWorker], which owns every URL read from now on.
+   *
+   * The event is copied with `AccessibilityEvent.obtain(event)`, so its `source` stays valid
+   * after the callback returns (the platform recycles the original). The worker recycles
+   * every copy it takes, and a full queue drops the copy instead of blocking the callback
+   * thread: the poll and the next event are the safety net, never the queue.
+   */
+  private fun enqueueUrlScan(event: AccessibilityEvent) {
+    val copy = try {
+      AccessibilityEvent.obtain(event)
+    } catch (error: Throwable) {
+      Log.w(TAG, "Could not copy browser event: ${error.message}")
+      return
+    }
+    if (!urlScanQueue.offer(copy)) {
+      try {
+        copy.recycle()
+      } catch (error: Throwable) {
+        // Already recycled.
+      }
+    }
+    ensureUrlScanWorker()
+  }
+
+  /** Starts the one URL worker thread, exactly like `AccessibilityService.u` in the DEX. */
+  private fun ensureUrlScanWorker() {
+    val running = urlScanWorker
+    if (running != null && running.isAlive) return
+    val worker = Thread({ urlScanLoop() }, "habit-url-scan")
+    worker.priority = Thread.MIN_PRIORITY
+    urlScanWorker = worker
+    worker.start()
+  }
+
+  /**
+   * The URL worker: takes one copied event at a time and scans the page it came from.
+   *
+   * It runs off the accessibility callback thread, so a slow node walk can never delay an
+   * event (or lose it), and it never touches an event it did not create.
+   */
+  private fun urlScanLoop() {
+    while (true) {
+      val event = try {
+        urlScanQueue.take()
+      } catch (error: InterruptedException) {
         return
       }
-      scanPage(pkg, safeEvent)
-    } catch (error: Throwable) {
-      Log.w(TAG, "scan failed: ${error.message}")
+      try {
+        if (HabitStore.state(this).protectionEnabled) {
+          val pkg = event.packageName?.toString()
+          if (pkg != null && isBrowserPackage(pkg)) {
+            val source = try {
+              event.source
+            } catch (error: Throwable) {
+              null
+            }
+            scanPage(pkg, source)
+          }
+        } else {
+          HabitGuard.hideOverlay()
+        }
+      } catch (error: Throwable) {
+        Log.w(TAG, "URL scan failed: ${error.message}")
+      } finally {
+        try {
+          event.recycle()
+        } catch (error: Throwable) {
+          // Already recycled.
+        }
+      }
     }
   }
 
@@ -2167,6 +2232,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     stopTamperWatch()
     stopPrivateProbes()
+    stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.stop()
     HabitGuard.detach()
@@ -2176,10 +2242,26 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onDestroy() {
     stopTamperWatch()
     stopPrivateProbes()
+    stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.release()
     HabitGuard.detach()
     super.onDestroy()
+  }
+
+  /** Ends the URL worker and drops everything it still had queued. */
+  private fun stopUrlScanWorker() {
+    val worker = urlScanWorker
+    urlScanWorker = null
+    worker?.interrupt()
+    while (true) {
+      val pending = urlScanQueue.poll() ?: break
+      try {
+        pending.recycle()
+      } catch (error: Throwable) {
+        // Already recycled.
+      }
+    }
   }
 
   /**
@@ -2191,22 +2273,21 @@ class HabitAccessibilityService : AccessibilityService() {
    * holding a bare word or a half-typed host yields no host at all — while the committed
    * address of an adult domain blocks the moment it appears, however it got there.
    */
-  private fun scanPage(pkg: String, event: AccessibilityEvent) {
-    if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
-    // The block screen already covers the display. Blocking again would only send the same
-    // redirect intent a second time, and that intent is what pulls the browser to the front.
-    if (HabitGuard.isBlockScreenCovering()) return
-    // Nothing about focus, typing or the page's own state suppresses this scan. Stay
-    // Focused reads the focused address bar exactly like an unfocused one, and the only
-    // judgement is `AdultFilter.navigatedHost`: a bare word, a half-typed host or a search
-    // query with whitespace in it never yields a host, while a committed address does —
-    // whether it was typed, pasted, picked from an autocomplete row, reached by a link, a
-    // tab switch or Back. A timed "typing" pause is what let pasted and submitted URLs
-    // load untouched, so there is none.
-    // Bottom-up first: the event itself usually originates at the URL bar, which is the only
-    // reliable way to read a Compose toolbar, and a window-root walk is the fallback when
-    // the event came from WebView content (source pruned, the bar lives on another branch).
-    val hit = findUrlNodeBottomUp(event.source, urlBarIds(pkg))
+  private fun scanPage(pkg: String, source: AccessibilityNodeInfo?) {
+    // A text change in the address bar is scanned too, exactly like `l3->run` does: Chromium
+    // autocompletes `x` to `xhamster.com` while the key is still down, that event is the only
+    // one that arrives before the user taps Enter, and skipping it was how an autocompleted
+    // adult domain loaded untouched. A search query still cannot block — it has whitespace —
+    // and a single letter never parses as a host.
+    // Nothing about focus, typing or the page's own state suppresses this scan: the only
+    // judgement is `AdultFilter.navigatedHost`, so a bare word, a half-typed host or a query
+    // with whitespace never yields a host while a committed address blocks however it got
+    // there — typed, pasted, picked from an autocomplete row, a link, a tab switch or Back.
+    // Bottom-up first, exactly like `AccessibilityService->c` in 11classess.dex: start at the
+    // event's own node and walk up to 60 ancestors, searching each ancestor's subtree for the
+    // browser's URL-bar ids. That is what finds the toolbar from an event whose source is
+    // inside the WebView, which is where every missed block happened before.
+    val hit = findUrlNodeBottomUp(source, urlBarIds(pkg))
     val eventText = hit?.let { (node, viewId) -> extractTextFromUrlNode(node, viewId) }
     // Every toolbar node is judged, not just the first one that parses: one stale node must
     // never hide the address the other one already shows.
@@ -2214,7 +2295,7 @@ class HabitAccessibilityService : AccessibilityService() {
       .mapNotNull { text -> AdultFilter.navigatedHost(text) }
       .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
       ?: return
-    // The browser package rides along so the block can overwrite that tab in place.
+    // The browser package rides along so the block can name the browser it escaped from.
     HabitGuard.onBlockedHost(this, host, pkg)
   }
 
@@ -2230,9 +2311,6 @@ class HabitAccessibilityService : AccessibilityService() {
   fun pollBrowserGuard() {
     try {
       if (!HabitStore.state(this).protectionEnabled) return
-      // A block screen already covers the display: re-blocking behind it would only fire
-      // its redirect intent again and pull the browser back to the front.
-      if (HabitGuard.isBlockScreenCovering()) return
       // Stateless front detection: the live windows decide, never the browser latch.
       val pkg = frontAppPackage() ?: return
       if (!isBrowserPackage(pkg)) return
@@ -2360,7 +2438,6 @@ class HabitAccessibilityService : AccessibilityService() {
   companion object {
     private const val TAG = "HabitA11y"
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
-    private const val SCAN_INTERVAL_MS = 60L
     private const val ROUTE_INTERVAL_MS = 1_000L
     /** A watched window smaller than this is a thumbnail and is not routed to the scanner. */
     private const val MIN_WATCHED_WINDOW_PX = 80

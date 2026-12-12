@@ -2,12 +2,9 @@ package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.Browser
 import android.util.Log
 
 /**
@@ -26,30 +23,9 @@ object HabitGuard {
   private const val TAMPER_KICK_COOLDOWN_MS = 400L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
   /**
-   * The page a blocked browser tab is sent to. It carries the `sfb=blk` marker so a
-   * redirected tab can never be read as a fresh adult navigation.
-   */
-  private const val SAFE_REDIRECT_URL = "https://www.google.com/?sfb=blk"
-  /**
-   * The block screen is what leaves the browser, so nothing presses Home behind it: the
-   * redirect intent is only handed over at 0 ms. This is the retry delay for a block screen
-   * the window manager refused once.
+   * Retry delay for a block screen the window manager refused once.
    */
   private const val OVERLAY_RETRY_MS = 200L
-  /**
-   * How long one browser block sequence is allowed to run before another may start. This is
-   * an in-flight guard for the redirect intent, *not* a blocking suppression: it is short
-   * enough that a page still on screen one second later (a Back into the tab's history, a
-   * redirect the browser refused) is blocked again immediately.
-   */
-  private const val BROWSER_BLOCK_IN_FLIGHT_MS = 800L
-  /**
-   * How long a freshly drawn block screen suppresses a second detection of the same visit.
-   * Bounded on purpose: if the system ever keeps the window attached without painting it,
-   * the next second re-blocks and the screen is drawn again, so a phantom overlay heals
-   * itself instead of muting the browser for the whole session.
-   */
-  private const val BLOCK_SCREEN_SETTLE_MS = 5_000L
   /** One incognito kick-out per 1.5 s: the browser's own events repeat many times. */
   private const val INCOGNITO_COOLDOWN_MS = 1_500L
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
@@ -60,8 +36,6 @@ object HabitGuard {
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
   @Volatile private var lastIncognitoAt = 0L
-  @Volatile private var lastBrowserBlockAt = 0L
-  @Volatile private var blockScreenShownAt = 0L
 
   fun attach(service: HabitAccessibilityService) {
     this.service = service
@@ -82,53 +56,22 @@ object HabitGuard {
    * [host] is the address the browser actually navigated to, read from the URL bar. Page
    * text, window titles and search queries never reach this point, so looking an adult term
    * up on a search engine is allowed and only opening an adult domain blocks.
+   *
+   * There is deliberately **no** time-based suppression here. Stay Focused's block path
+   * (`l3->run` in 11classess.dex) fires Back + Home for every matching event; every window
+   * that was added on top of it — a 5 s attempt dedupe, an 800 ms in-flight guard, a
+   * "block screen is already up" check — is one more way for a real block to be swallowed,
+   * which is exactly the failure real-device testing kept reproducing. Only the daily
+   * *counter* is deduped, so one visit adds one attempt.
    */
   fun onBlockedHost(context: Context, host: String, browserPackage: String? = null) {
     if (!HabitStore.state(context).protectionEnabled) return
     if (!AdultFilter.isAdultHost(host)) return
 
-    // The redirect + overlay sequence needs a moment to land, so a burst of events from the
-    // same visit must not stack intents. This is the only suppression, and it is checked
-    // *before* the counter: the number on Home can therefore never move without a block
-    // really running.
-    val now = SystemClock.elapsedRealtime()
-    if (now - lastBrowserBlockAt < BROWSER_BLOCK_IN_FLIGHT_MS) return
-    lastBrowserBlockAt = now
-
-    // Only the *counter* is deduped: one visit adds one attempt even though the browser
-    // emits an event per 60 ms. The block itself is never swallowed for those 5 seconds —
-    // that is exactly how a page returned to with Back, or one the browser refused to
-    // redirect, loaded again with nothing happening.
     val counted = HabitStore.registerAttempt(context, host)
     val total = counted ?: HabitStore.attemptsToday(context)
 
     showBlockScreen(host, total, BlockSource.BROWSER, browserPackage)
-  }
-
-  /**
-   * Overwrites the browser's active tab with the safe page.
-   *
-   * Back only works when the adult page was reached from somewhere inside that tab. A tab
-   * opened from a bookmark, a link in another app or a notification has no history at all, so
-   * Back does nothing and Home only minimizes the browser — the adult page would still be
-   * loaded the next time the browser is opened. `ACTION_VIEW` with the browser's own package
-   * and `EXTRA_APPLICATION_ID` set to that same package makes Chrome / Brave / Edge / Firefox
-   * / Samsung Internet navigate the *existing* tab to the safe page, destroying the adult
-   * page in place. Returns false when the browser refused the intent.
-   */
-  private fun redirectBrowserTab(context: Context, browserPackage: String): Boolean {
-    return try {
-      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(SAFE_REDIRECT_URL)).apply {
-        setPackage(browserPackage)
-        putExtra(Browser.EXTRA_APPLICATION_ID, browserPackage)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-      }
-      context.startActivity(intent)
-      true
-    } catch (error: Throwable) {
-      Log.w(TAG, "Browser tab redirect failed for $browserPackage: ${error.message}")
-      false
-    }
   }
 
   /**
@@ -365,58 +308,38 @@ object HabitGuard {
       // A freeform window or a PiP player survives Back and Home: the window itself has to
       // be dismissed before the block screen covers the display.
       if (multiWindow) currentService.dismissFloatingWindows()
-      var redirected = false
-      if (browserBlock) {
-        // Overwrite the adult tab in place. A tab opened from a bookmark, a link in another
-        // app or a notification has no history at all, so Back does nothing and Home only
-        // minimizes the browser with the page still loaded — the tab itself has to be sent
-        // to the safe page.
-        if (packageHint != null) redirected = redirectBrowserTab(currentService, packageHint)
-      } else {
-        // Back goes first: the overlay asks for focus, and a global Back fired afterwards
-        // would be delivered to the block screen's own key handler instead of the app.
-        try {
-          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-        } catch (error: Throwable) {
-          Log.w(TAG, "Back action failed: ${error.message}")
-        }
-        // A floating window or a split half survives a single Back, so both views are closed
-        // before the block screen takes over the display.
-        if (multiWindow) {
-          try {
-            currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-          } catch (error: Throwable) {
-            Log.w(TAG, "Home action failed: ${error.message}")
-          }
-        }
+
+      // Stay Focused's exact escape (`l3->run`): performGlobalAction(1) then
+      // performGlobalAction(2) — Back, then Home. There is no ACTION_VIEW and no redirect
+      // intent at all. The redirect used to open google.com/?sfb=blk in a *new* tab (Brave
+      // honoured it as a fresh navigation) and left the adult tab loaded behind it, and a
+      // Home fired behind that pending intent dragged the browser back over the launcher.
+      // Back + Home simply removes the page from the screen every time; switching back to
+      // the adult tab fires a fresh window-state event, which is blocked again the same way.
+      try {
+        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+      } catch (error: Throwable) {
+        Log.w(TAG, "Escape action failed: ${error.message}")
       }
 
       val shown = showOverlay(currentService, attemptsToday, source)
 
-      if (browserBlock) {
-        // Stay Focused's sequence, without the race that real-device testing exposed: the
-        // tab is overwritten at 0 ms and the block screen covers the display at 0 ms.
-        // NOTHING presses Home here — Home fired behind a just-started redirect intent made
-        // the browser activity come back to the front *after* Home and sit on the launcher,
-        // which is what left the page visible with no block screen over it. The block screen
-        // is the one that leaves the browser: its ``← Go back`` goes Home.
-        if (!redirected) Log.w(TAG, "Browser refused the safe redirect — page left behind")
-        if (!shown) {
-          // Refused window: try once more, and escape the browser if that fails too.
-          mainHandler.postDelayed(
-            {
-              val retried = showOverlay(currentService, attemptsToday, source)
-              if (!retried) {
-                try {
-                  currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-                } catch (error: Throwable) {
-                  Log.w(TAG, "Home action failed: ${error.message}")
-                }
+      if (!shown) {
+        // Refused window: try once more, and escape again if that fails too.
+        mainHandler.postDelayed(
+          {
+            val retried = showOverlay(currentService, attemptsToday, source)
+            if (!retried) {
+              try {
+                currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+              } catch (error: Throwable) {
+                Log.w(TAG, "Home action failed: ${error.message}")
               }
-            },
-            OVERLAY_RETRY_MS
-          )
-        }
+            }
+          },
+          OVERLAY_RETRY_MS
+        )
       }
 
       mainHandler.postDelayed(
@@ -463,9 +386,8 @@ object HabitGuard {
     val currentService = service ?: return
     try {
       if (browserBlock) {
-        // Home only, and only when the block screen is not on screen to cover the page: the
-        // tab was overwritten with the safe page, so Back from here would reopen the adult
-        // page, and a second redirect intent would pull the browser back to the front.
+        // The adult tab is still loaded behind the block, so Back would walk straight into
+        // it: Home only, and only while the block screen is not covering the page already.
         if (!isBlockScreenVisible() && currentService.stillOnAdultHost()) {
           currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
         }
@@ -496,25 +418,12 @@ object HabitGuard {
   }
 
   /**
-   * True while the block screen covers the same visit it was drawn for.
-   *
-   * The page behind it is already the safe redirect, so scanning it again would only fire a
-   * second intent and pull the browser to the front. The window is bounded: after
-   * [BLOCK_SCREEN_SETTLE_MS] an adult page that is still readable wins over a screen that is
-   * attached but not painted, so protection cannot be muted by a stuck overlay.
-   */
-  fun isBlockScreenCovering(): Boolean =
-    isBlockScreenVisible() &&
-      SystemClock.elapsedRealtime() - blockScreenShownAt < BLOCK_SCREEN_SETTLE_MS
-
-  /**
    * Leaves the blocked content: dismiss the block screen, then land on the home screen.
    *
    * This is the only exit the block screen has (its ``← Go back`` action, the Back gesture
-   * it swallows, and its auto-dismiss timer). It is never a global Back: for a browser the
-   * adult tab was overwritten with the safe page, so Back would walk back into the adult
-   * page from that tab's history. Home is also what the user asked for — they land on the
-   * launcher while the blocked tab is already the safe page.
+   * it swallows, and its auto-dismiss timer). Back would only walk into the page that was
+   * just blocked, so the exit is Home — the user lands on the launcher, exactly like Stay
+   * Focused's Back + Home kick-out.
    */
   fun dismissAndGoHome() {
     hideOverlay()
