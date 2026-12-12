@@ -40,8 +40,10 @@ import kotlin.math.min
  *  - Stage 1 (TFLite MobileNetV2, 224x224, XNNPACK + fp16) scores three squares cut from
  *    the app's central media viewport, and stage 2 (ONNX NudeNet 320n, 320x320) adds
  *    explicit-body detections on the tiles stage 1 found suspicious.
- *  - Blocking needs two consecutive positive frames: a small preview scrolled past the chat
- *    list is never enough, while a playing video or an opened 18+ post blocks within ~2 s.
+ *  - Blocking is instant: the first positive frame closes the app, so a fast scroll past 18+
+ *    media and a two-second clip are caught. The media-viewport crop, the NudeNet box-size
+ *    filter and the skin / Hentai gates are what keep avatars, chat-list thumbnails and dark
+ *    UI from ever scoring positive.
  *  - There is no "screen did not change" gate and no adaptive slow-down: every tick takes a
  *    screenshot and classifies it, so a still explicit image is re-scored every second and
  *    the loop can never fall behind the content.
@@ -155,9 +157,9 @@ object AiVisualScanner {
 
   @Volatile private var lastCaptureAt = 0L
   /**
-   * Positives seen in a row. Two in a row mean the media stayed on screen for ~2 s, which
-   * is what separates a real video / post from an avatar or a thumbnail scrolled past the
-   * chat list. Reset by any safe frame and by every start / stop.
+   * Positives seen in a row. The project rule is an instant 1-frame block, so this reaches
+   * [AiCascadeConfig.CONFIRM_FRAMES] on the first positive frame; it is still counted and
+   * reset so a future confirmation level keeps working unchanged.
    */
   @Volatile private var consecutivePositiveFrames = 0
 
@@ -725,8 +727,8 @@ object AiVisualScanner {
 
       // Skin gate: a text / code / dashboard tile has (almost) no human skin, so its stage 1
       // output is not evidence on its own. GitHub in dark mode scored `Hentai` 0.25+ from
-      // coloured icons and white text and used to be blocked after two frames. Such a tile
-      // can only be positive when NudeNet actually sees an exposed body part.
+      // coloured icons and white text and used to score `Hentai` high enough to block. Such a
+      // tile can only be positive when NudeNet actually sees an exposed body part.
       fun stage1Allowed(index: Int): Boolean =
         skinRatios[index] >= AiCascadeConfig.SKIN_MIN_RATIO
 
@@ -821,10 +823,10 @@ object AiVisualScanner {
       }
       lastStage2Score = nudeMax
 
-      // Two consecutive positive frames are required before the block screen appears. A
-      // profile picture, an avatar-sized thumbnail or a single odd frame never gets there,
-      // while a playing video / opened 18+ post is positive on every frame and blocks in
-      // ~2 s. A safe frame clears the streak immediately.
+      // One positive frame blocks on the spot (CONFIRM_FRAMES = 1): a fast scroll past 18+
+      // content, a two-second clip or a single explicit frame is never cleared by the next
+      // normal screen. The crop plan and the box filter are what keep avatars and chat-list
+      // thumbnails from scoring positive in the first place.
       if (reason != null) {
         consecutivePositiveFrames += 1
         if (consecutivePositiveFrames >= AiCascadeConfig.CONFIRM_FRAMES) {

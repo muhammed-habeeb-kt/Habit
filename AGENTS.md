@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-12-11 (Part 37: modern Firefox URL bars, tab overwrite on block)_
+_Last updated: 2026-12-12 (Part 38: focus no longer hides a loaded URL, Brave private tabs)_
 
 ## Product
 
@@ -272,11 +272,12 @@ section lists the surface area and the rules the engine keeps.
    NudeNet `s_nude_max` `0.20`; stage 2 (NudeNet 320n, `FLOAT32 [N,3,H,W] -> [N,22,A]`) is
    additive only, runs on tiles that crossed the 0.05 / porn 0.015 gate, and ignores every
    box narrower or shorter than 18% of the crop side (58 px of 320) or smaller than 4% of
-   the crop area, so icons, emoji and avatars never count. A block needs
-   `AiCascadeConfig.CONFIRM_FRAMES` (2) **consecutive** positive frames, ~2 s of media on
-   screen: a thumbnail scrolled past the chat list clears on the next frame, while a playing
-   video or an opened 18+ post stays positive and blocks. A safe frame resets the streak.
-   There is no pixel-diff gate and no frame is ever skipped.
+   the crop area, so icons, emoji and avatars never count. A block is **instant**:
+   `AiCascadeConfig.CONFIRM_FRAMES` is `1`, so the frame that scores positive closes the app
+   (a fast scroll past 18+ media and a two-second clip are never cleared by the next normal
+   screen), while the media-viewport crop, the box filter and the skin / Hentai gates are
+   what keep avatars and chat lists from scoring positive at all. There is no pixel-diff gate
+   and no frame is ever skipped.
 5. **Verdict** — `HabitGuard.onAiMatch(context, "<pkg>:ai-screenshot", appLabel)` keeps the
    5-second dedupe stable, shows `• AI • APP`, presses Back before the overlay takes focus,
    and falls back to Home when the overlay was refused. A refused capture is not swallowed
@@ -673,6 +674,22 @@ longer trusts `rootInActiveWindow` alone.
   any frame they inherit. Crops kept a full-width layout; Part 34 then removed the last 8%
   trim. `INCOGNITO_DIAGNOSTIC_BYPASS` no longer exists — the verified private-tab guard and
   its `FLAG_SECURE` fallback stay as described in Part 32.
+- [x] Part 38 — Brave is blocked again, in a normal tab and in private mode. A loaded URL
+  was being swallowed as “still typing” because Chromium keeps `:id/url_bar` focused after
+  Enter (`browserUrlBarFocused` is gone): only a keystroke in the last 1.5 s
+  (`lastUrlBarEditAt`, recorded from top-bar `TYPE_VIEW_TEXT_CHANGED` outside a WebView)
+  pauses the scan, so `xhamster.com` blocks the moment the page loads while typing or
+  searching still never does. Chrome's `:id/url_bar` is now listed before its stale
+  `:id/origin` status node. Private mode gained the tap that opens it:
+  `isPrivateTabEntryTap` matches only a `TYPE_VIEW_CLICKED` whose row reads `new private tab`
+  / `new incognito tab` / `new secret tab` / `new inprivate tab` (reading `event.text` even
+  with no source, and only while the browser really is on screen), blocks at once and arms
+  the staged probes; `close all private tabs` / `close all incognito tabs` joined the
+  private-mode sentences. Layer 1 now also catches the HyperOS answer to a `FLAG_SECURE`
+  window: a *successful* capture that is pure black across a sampled grid
+  (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
+  not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
+  again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
 - [x] Part 37 — Browser URL detection rewritten bottom-up and the blocked tab is now
   overwritten in place. `urlBarIds` lists every known browser (Chrome / beta / dev, Brave,
   Edge, Samsung + Lite, Firefox / beta / Fenix, Opera / Mini / beta / Touch, Yandex, Kiwi,
@@ -830,6 +847,11 @@ Part 36 changes Kotlin (the media-viewport crop, the NudeNet box filter, the two
 confirmation and the clean notification line) plus the floating dock's label widths, so the
 development APK must be rebuilt. The manifest and the accessibility XML are unchanged, so
 the service does not need to be toggled off and on.
+
+Part 38 changes Kotlin and one Home label (the typing-quiet URL gate, the private-mode entry
+click, the black secure-frame check and `CONFIRM_FRAMES = 1`), so the development APK must be
+rebuilt. The manifest and the accessibility XML are unchanged, so the service does not need to
+be toggled off and on after installing it.
 
 Part 37 changes Kotlin only (bottom-up URL bar reading, the Compose Firefox extraction, the
 host normalization cache, the safe tab redirect and the window caches), so the development

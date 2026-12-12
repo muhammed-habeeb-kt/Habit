@@ -12,9 +12,9 @@ import android.content.Context
  *  - Stage 2 is a 320x320 NudeNet YOLOv8n detector (`.onnx`, ONNX Runtime) and is additive:
  *    it only runs on the tiles stage 1 found suspicious, and it can flag an explicit frame
  *    stage 1 was unsure about.
- *  - blocking needs two consecutive positive frames (~1.5–2 s of media on screen), so a
- *    small preview scrolled past a chat list never closes the app, while a playing video or
- *    an opened 18+ post is still caught within two seconds.
+ *  - one positive frame blocks on the spot, so a fast scroll past 18+ media and a two-second
+ *    clip are caught; the crop plan and the stage-2 box filter are what keep tiny avatars and
+ *    chat-list thumbnails from ever scoring positive.
  *
  * The capture loop is deliberately brutal and simple: one screenshot and a full
  * classification every [CAPTURE_INTERVAL_MS] for as long as a watched app is in front.
@@ -79,17 +79,19 @@ object AiCascadeConfig {
   const val MIN_NUDE_BOX_AREA_RATIO = 0.04f
 
   /**
-   * Consecutive positive frames needed before the block screen appears. One frame is too
-   * jumpy for a chat list (a small thumbnail scrolled past, a video preview): two frames
-   * mean the content was really on screen for about 1.5–2 s, while a playing video or an
-   * opened 18+ post still blocks within two seconds.
+   * Consecutive positive frames needed before the block screen appears.
+   *
+   * The project rule is an instant 1-frame block: a fast scroll past 18+ content, a two-second
+   * clip and a single explicit frame must never be cleared by the next normal screen, so the
+   * very frame that scored positive closes the app. The avatar gutters, the media viewport
+   * crop, the NudeNet box-size filter and the skin / Hentai gates are what keep a chat list
+   * and a circular profile picture from ever scoring positive in the first place.
    */
-  const val CONFIRM_FRAMES = 2
+  const val CONFIRM_FRAMES = 1
 
   /**
-   * A tile is a positive (18+) screen when any of these is reached. A positive tile is
-   * counted per frame, and [CONFIRM_FRAMES] positive frames in a row are what closes the
-   * app, so one stray tile on a chat list cannot block on its own.
+   * A tile is a positive (18+) screen when any of these is reached. One positive tile in one
+   * frame is enough to close the app ([CONFIRM_FRAMES]).
    */
   const val POSITIVE_STAGE1_COMBINED = 0.38f
   const val POSITIVE_STAGE1_EXPLICIT = 0.20f

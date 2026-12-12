@@ -373,7 +373,7 @@ export default function HomeScreen() {
           <View style={styles.grow}>
             <Text style={styles.cardTitle}>Browser Blocking</Text>
             <Text style={styles.cardSubtitle} numberOfLines={1}>
-              {enabled ? `Active • Watching ${BROWSERS.length} browsers` : 'Paused'}
+              {enabled ? 'Active • Every installed browser' : 'Paused'}
             </Text>
             <View style={styles.browserRow}>
               {BROWSERS.map((browser) => (

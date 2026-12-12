@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -32,6 +33,13 @@ import androidx.core.content.ContextCompat
  */
 class HabitAccessibilityService : AccessibilityService() {
   private var lastScanAt = 0L
+  /**
+   * When the user last typed into a browser's own address / search bar. Only a *live*
+   * keystroke may suppress the adult scan: Chromium keeps `:id/url_bar` focused after Enter,
+   * so a focus-based typing check hid every navigated adult page (Brave, Chrome) and nothing
+   * ever blocked.
+   */
+  @Volatile private var lastUrlBarEditAt = 0L
   /**
    * Every browser installed on the phone, discovered through PackageManager instead of a
    * hardcoded list, so Brave, DuckDuckGo, Vivaldi, Kiwi, UC, Tor and anything else that
@@ -157,6 +165,13 @@ class HabitAccessibilityService : AccessibilityService() {
     // window can hide its accessibility root, and the watchdog still has to probe it.
     noteBrowserFront(pkg)
 
+    // A keystroke in the browser's own address bar is the only thing that may pause the page
+    // scan, and only for a moment (see scanPage). It is recorded here, before the scene
+    // throttles below, so no event is ever lost.
+    if (safeEvent.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED && isBrowserPackage(pkg)) {
+      noteUrlBarEdit(safeEvent)
+    }
+
     // Any app that is not a browser is a safe place to prove the screenshot capability: a
     // browser may already be a private (secure) window, which can never prove anything.
     if (!screenshotAccessWorks && pkg != packageName && !isBrowserPackage(pkg)) {
@@ -182,7 +197,17 @@ class HabitAccessibilityService : AccessibilityService() {
     // render at all, so this runs before the URL scan. A tap that opens private mode and
     // browser chrome that only exists inside one are the two signals: an open ⋮ menu, a
     // normal home page and a page that merely contains the word are never matched.
-    if (isBrowserPackage(pkg) && handlePrivateTabEvent(safeEvent, pkg)) return
+    if (isBrowserPackage(pkg)) {
+      if (handlePrivateTabEvent(safeEvent, pkg)) return
+    } else if (safeEvent.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+      // A browser popup menu (⋮ → "New private tab") can be attributed to another package
+      // while the browser still owns the screen, so the click vocabulary is read against the
+      // browser in front as well — but only while that browser really is on screen.
+      val latched = browserFrontPackage()
+      if (latched != null && browserOnScreen(latched) && handlePrivateTabEvent(safeEvent, latched)) {
+        return
+      }
+    }
 
     // Watched apps and watched websites are guarded by the screenshot cascade, not by text
     // or URL scanning. Every event is offered to the router, not just a window-state change:
@@ -390,6 +415,18 @@ class HabitAccessibilityService : AccessibilityService() {
       return true
     }
 
+    // The tap that opens private mode is the moment it starts. Waiting for the private page
+    // to render its own chrome is what let Brave's "New private tab" through on HyperOS: the
+    // tab can appear with no private label and, on those builds, a secure window can even
+    // capture as a plain black frame. Only TYPE_VIEW_CLICKED is read here, so merely opening
+    // the ⋮ menu (or a normal page) never blocks.
+    if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED && isPrivateTabEntryTap(event)) {
+      Log.i(TAG, "Private-mode entry tapped in $pkg")
+      blockPrivateTab()
+      armPrivateProbes(pkg, PRIVATE_PROBE_STAGES_MS)
+      return true
+    }
+
     return when (event.eventType) {
       // A tap inside the page can never open a private tab, so it never costs a probe: only
       // a tap on the browser's own chrome re-reads the ids and re-arms the staged probe.
@@ -407,6 +444,69 @@ class HabitAccessibilityService : AccessibilityService() {
       }
       else -> false
     }
+  }
+
+  /**
+   * True when this click opened a private / incognito tab.
+   *
+   * Android popup menus deliver the tapped row's own label, and on a browser menu that label
+   * is the entry point of private mode itself: Chrome's "New Incognito tab", Brave's "New
+   * private tab", Edge's "New InPrivate tab", Firefox's "New private tab". Only the exact
+   * label counts, and only on a click, so a visible menu row, a home shortcut chip or a page
+   * that merely mentions private tabs never blocks. A click with no source node still matches,
+   * because the row's text arrives on the event itself.
+   */
+  private fun isPrivateTabEntryTap(event: AccessibilityEvent): Boolean {
+    var node: AccessibilityNodeInfo? = try {
+      event.source
+    } catch (error: Throwable) {
+      null
+    }
+    // Page content is never read: a link called "New private tab" inside a page is a page.
+    if (node != null && insideWebView(node)) return false
+
+    // A popup row often delivers its label on the event itself, with no source node at all.
+    for (raw in event.text) {
+      if (isPrivateTabEntryLabel(raw)) return true
+    }
+    if (isPrivateTabEntryLabel(event.contentDescription)) return true
+
+    var level = 0
+    while (node != null && level <= PRIVATE_CLICK_LEVELS) {
+      if (isPrivateTabEntryLabel(node.text)) return true
+      if (isPrivateTabEntryLabel(node.contentDescription)) return true
+      node = try {
+        node.parent
+      } catch (error: Throwable) {
+        null
+      }
+      level += 1
+    }
+    return false
+  }
+
+  private fun isPrivateTabEntryLabel(raw: CharSequence?): Boolean {
+    val label = normalizeLabel(raw) ?: return false
+    return label in PRIVATE_ENTRY_LABELS
+  }
+
+  /** True for a keystroke in the browser's own address / search bar, not in page content. */
+  private fun noteUrlBarEdit(event: AccessibilityEvent) {
+    val source = try {
+      event.source
+    } catch (error: Throwable) {
+      null
+    } ?: return
+    val className = try {
+      source.className?.toString() ?: ""
+    } catch (error: Throwable) {
+      ""
+    }
+    if (!className.contains("EditText", ignoreCase = true)) return
+    // A search box, a comment field or a login form inside the page is page content: typing
+    // there can never be the user composing an address, so it must not pause protection.
+    if (insideWebView(source)) return
+    lastUrlBarEditAt = SystemClock.elapsedRealtime()
   }
 
   /** True when the tap landed in a WebView / GeckoView, i.e. on the page itself. */
@@ -705,13 +805,19 @@ class HabitAccessibilityService : AccessibilityService() {
         ContextCompat.getMainExecutor(this),
         object : TakeScreenshotCallback {
           override fun onSuccess(screenshot: ScreenshotResult) {
-            // A normal page is never FLAG_SECURE. Release the frame and remember that this
-            // build can really capture, which is what makes error 2 mean "private tab".
+            // A normal page is never FLAG_SECURE. Remember that this build can really
+            // capture, which is what makes error 2 mean "private tab".
             screenshotAccessWorks = true
-            try {
-              screenshot.hardwareBuffer.close()
-            } catch (error: Throwable) {
-              // Already closed by the framework.
+            // HyperOS / MIUI do not always refuse a secure window: the capture succeeds and
+            // hands over a frame in which every pixel is pure black (the same black the
+            // screen recorder shows over a private tab). A normal page always paints its
+            // status bar or toolbar, so an all-black frame inside a browser *is* the private
+            // tab, and waiting for a refusal code alone never caught Brave's.
+            if (secureFrameIsBlack(screenshot)) {
+              Log.i(TAG, "All-black secure frame in $pkg — private tab")
+              stopPrivateProbes()
+              blockPrivateTab()
+              return
             }
           }
 
@@ -742,6 +848,59 @@ class HabitAccessibilityService : AccessibilityService() {
       )
     } catch (error: Throwable) {
       Log.w(TAG, "Secure probe unavailable: ${error.message}")
+    }
+  }
+
+  /**
+   * True when a *successful* capture is nothing but black.
+   *
+   * The frame is copied, sampled on a fixed grid and released in a `finally` block, so the
+   * hardware buffer never leaks and no pixel is kept: only the yes / no answer leaves this
+   * method. A single bright pixel anywhere (status bar clock, toolbar, page content) answers
+   * false, which is why a dark-mode page or a letterboxed video is never mistaken for one.
+   */
+  private fun secureFrameIsBlack(screenshot: ScreenshotResult): Boolean {
+    var bitmap: Bitmap? = null
+    try {
+      val wrapped = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, null) ?: return false
+      bitmap = wrapped.copy(Bitmap.Config.ARGB_8888, false) ?: return false
+      val width = bitmap.width
+      val height = bitmap.height
+      if (width <= 0 || height <= 0) return false
+      val stepX = maxOf(1, width / BLACK_FRAME_SAMPLES)
+      val stepY = maxOf(1, height / BLACK_FRAME_SAMPLES)
+      var y = 0
+      while (y < height) {
+        var x = 0
+        while (x < width) {
+          val pixel = bitmap.getPixel(x, y)
+          val red = (pixel shr 16) and 0xFF
+          val green = (pixel shr 8) and 0xFF
+          val blue = pixel and 0xFF
+          if (red > BLACK_FRAME_MAX_CHANNEL ||
+            green > BLACK_FRAME_MAX_CHANNEL ||
+            blue > BLACK_FRAME_MAX_CHANNEL
+          ) {
+            return false
+          }
+          x += stepX
+        }
+        y += stepY
+      }
+      return true
+    } catch (error: Throwable) {
+      return false
+    } finally {
+      try {
+        bitmap?.recycle()
+      } catch (error: Throwable) {
+        // Already recycled.
+      }
+      try {
+        screenshot.hardwareBuffer.close()
+      } catch (error: Throwable) {
+        // Already closed by the framework.
+      }
     }
   }
 
@@ -1193,42 +1352,6 @@ class HabitAccessibilityService : AccessibilityService() {
       Log.w(TAG, "browser window list unavailable: ${error.message}")
     }
     return texts
-  }
-
-  /**
-   * True while the browser's own URL / search bar holds the input focus, i.e. the user is
-   * typing an address or a query. Nothing is blocked in that state: the bar holds a
-   * fragment of text ("xhamster" on the way to a search or a domain) rather than a page.
-   */
-  private fun browserUrlBarFocused(pkg: String): Boolean {
-    for (root in browserRoots(pkg)) {
-      for (viewId in urlBarIds(pkg)) {
-        // A badge or a toolbar container is never typed into, so its focus says nothing
-        // about the user composing an address.
-        if (!isEditableUrlBarId(viewId)) continue
-        val focused = try {
-          root.findAccessibilityNodeInfosByViewId(viewId)?.any { node -> node.isFocused }
-        } catch (error: Throwable) {
-          null
-        }
-        if (focused == true) return true
-      }
-      // Browsers without a known URL-bar id: any focused text field in the browser's own
-      // chrome is that browser's address / search bar; a field inside a page is in a WebView.
-      val focused = try {
-        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-      } catch (error: Throwable) {
-        null
-      } ?: continue
-      val className = try {
-        focused.className?.toString() ?: ""
-      } catch (error: Throwable) {
-        ""
-      }
-      if (!className.lowercase().contains("edittext")) continue
-      if (!insideWebView(focused)) return true
-    }
-    return false
   }
 
   /**
@@ -1998,23 +2121,22 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun scanPage(pkg: String, event: AccessibilityEvent) {
     if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return
+    // Typing never blocks, but *focus* no longer does: Chromium leaves `:id/url_bar` focused
+    // after Enter (and keeps the node focused while the page loads), so the old focus check
+    // swallowed the very navigation it had to catch — Brave loaded xhamster.com with the
+    // address bar focused and nothing happened. Only a keystroke in the last
+    // [TYPING_QUIET_MS] pauses the scan; once the user stops typing, a URL bar that shows a
+    // blocked host is a page that was really opened.
+    if (SystemClock.elapsedRealtime() - lastUrlBarEditAt < TYPING_QUIET_MS) return
     // Bottom-up first: the event itself usually originates at the URL bar, which is the only
-    // reliable way to read a Compose toolbar. It also tells typing apart from navigation
-    // without a second traversal — a focused address field is the user composing an address.
+    // reliable way to read a Compose toolbar, and a window-root walk is the fallback when
+    // the event came from WebView content (source pruned, the bar lives on another branch).
     val hit = findUrlNodeBottomUp(event.source, urlBarIds(pkg))
-    if (hit != null && isEditableUrlBarId(hit.second) && isFocused(hit.first)) return
-    if (browserUrlBarFocused(pkg)) return
     val eventText = hit?.let { (node, viewId) -> extractTextFromUrlNode(node, viewId) }
     val host = currentNavigatedHost(pkg, eventText) ?: return
     if (!AdultFilter.isAdultHost(host)) return
     // The browser package rides along so the block can overwrite that tab in place.
     HabitGuard.onBlockedHost(this, host, pkg)
-  }
-
-  private fun isFocused(node: AccessibilityNodeInfo): Boolean = try {
-    node.isFocused
-  } catch (error: Throwable) {
-    false
   }
 
   /**
@@ -2042,10 +2164,12 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun urlBarIds(pkg: String): List<String> = when (pkg) {
     "com.android.chrome" -> listOf(
-      "com.android.chrome:id/origin",
-      "com.android.chrome:id/location_bar_incognito_badge",
+      // The editable bar first: `:id/origin` is a status TextView that can still hold the
+      // previous page's host while a new one loads, and it must never win the search.
       "com.android.chrome:id/url_bar",
-      "com.android.chrome:id/url_bar_amphibian"
+      "com.android.chrome:id/url_bar_amphibian",
+      "com.android.chrome:id/origin",
+      "com.android.chrome:id/location_bar_incognito_badge"
     )
     "com.chrome.beta" -> listOf(
       "com.chrome.beta:id/url_bar",
@@ -2206,12 +2330,18 @@ class HabitAccessibilityService : AccessibilityService() {
      * same service session (see [screenshotAccessWorks]).
      */
     private const val SCREENSHOT_SECURE_WINDOW_VENDOR = 2
+    /** Grid of pixels sampled per axis to call a captured frame all-black. */
+    private const val BLACK_FRAME_SAMPLES = 40
+    /** A channel above this is paint, not the black of a secure window. */
+    private const val BLACK_FRAME_MAX_CHANNEL = 2
 
     /**
      * Overlay packages that are never treated as a different foreground app: the system UI
      * (notification shade, volume panel) and the common soft keyboards.
      */
     private val TRANSIENT_OVERLAY_PACKAGES = setOf(
+      // Framework popup menus and toasts report `android`; they belong to the app below.
+      "android",
       "com.android.systemui",
       "com.google.android.inputmethod.latin",
       "com.android.inputmethod.latin",
@@ -2240,8 +2370,31 @@ class HabitAccessibilityService : AccessibilityService() {
     private val PRIVATE_STATE_LABELS = setOf(
       "you've gone incognito",
       "leave no trace on your device",
-      "this is a private tab"
+      "this is a private tab",
+      // Chromium's / Brave's tab-switcher rows, which exist only while private tabs are open.
+      "close all private tabs",
+      "close all incognito tabs"
     )
+
+    /**
+     * Layer 2: the browser-menu rows that *open* private mode. They are matched only on a tap
+     * (see [isPrivateTabEntryTap]), never while a menu is merely visible, so a normal session
+     * that opens the ⋮ menu is untouched.
+     */
+    private val PRIVATE_ENTRY_LABELS = setOf(
+      "new private tab",
+      "new incognito tab",
+      "new secret tab",
+      "new inprivate tab",
+      "new private window",
+      "new incognito window"
+    )
+
+    /** Ancestors read above a tapped node to find the menu row it belongs to. */
+    private const val PRIVATE_CLICK_LEVELS = 2
+
+    /** How long a keystroke in a browser's address bar pauses the adult page scan. */
+    private const val TYPING_QUIET_MS = 1_500L
 
     /**
      * Native private-mode views, verified on-device with Chrome and Brave. They exist only
