@@ -694,9 +694,10 @@ longer trusts `rootInActiveWindow` alone.
   patching ours again. Read from the bytecode (`AccessibilityService->onAccessibilityEvent`,
   `->c`, `->d`, `l3->run`, `l3->a/b/c`, `AppLaunchTrackerService->e`):
   **1. The block is Back + Home, never a redirect.** `l3->run` ends with
-  `performGlobalAction(1)` then `performGlobalAction(2)`; there is no `ACTION_VIEW` and no
-  `sfb=blk` page anywhere in the DEX (`strings 11classess.dex | grep '.dex'`-style search for
-  it returns nothing). Our redirect opened `google.com/?sfb=blk` in a **new** tab (Brave
+  `AccessibilityService.performGlobalAction` and routes a URL hit through `l3->a`; the DEX
+  does contain `sfb=blk`, but only as Stay Focused's own page
+  (`AppLaunchTrackerService->e` opens `https://www.stayfocused.me/blocked?sfb=blk`), which
+  Habit cannot serve. Our redirect opened `google.com/?sfb=blk` in a **new** tab (Brave
   treats an `ACTION_VIEW` from another app as a fresh navigation), left the adult tab loaded
   behind it, and the `+350 ms` Home raced that pending intent so the browser came back over
   the launcher. `HabitGuard.showBlockScreen` now fires BACK then HOME for a browser block and

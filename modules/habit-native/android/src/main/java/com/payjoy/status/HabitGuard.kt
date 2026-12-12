@@ -371,8 +371,6 @@ object HabitGuard {
       AiVisualScanner.noteOverlayError(
         "overlay blocked by the launcher — allow \"display over other apps\" for Habit"
       )
-    } else {
-      blockScreenShownAt = SystemClock.elapsedRealtime()
     }
     return shown
   }
