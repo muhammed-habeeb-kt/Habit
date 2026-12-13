@@ -15,6 +15,9 @@ import java.util.regex.Pattern
  * google.com is allowed while opening the site itself is not.
  *
  * Domains match the host itself or any subdomain (m.example.com matches example.com).
+ * On top of the list, any host label carrying an adult brand root blocks too, so the
+ * mirror / numbered clones a search result really opens (`xhamster46.desicategories.com`,
+ * `xhamster19.com`, `amp.xhamp.net`) cannot slip through just because nobody added them.
  */
 object AdultFilter {
   @Volatile private var domains: Set<String> = emptySet()
@@ -36,6 +39,36 @@ object AdultFilter {
 
   /** Mobile prefixes that address the same site as the bare host. */
   private val MOBILE_PREFIXES = listOf("www.", "m.", "mobile.")
+
+  /**
+   * Core adult brand roots. Search results for an adult term open numbered mirrors and
+   * re-hosted clones far more often than the canonical site (`xhamster46.desicategories.com`,
+   * `xhamster19.com`, `xhamster2.com`, `amp.xhamp.net`), and none of those is a domain any
+   * static list can keep up with. A host label that *contains* one of these roots is that
+   * site, whatever domain it was parked on.
+   */
+  private val ADULT_BRAND_STEMS = listOf(
+    "xhamster",
+    "xhamp",
+    "xvideos",
+    "xnxx",
+    "pornhub",
+    "redtube",
+    "youporn",
+    "spankbang",
+    "xmaster",
+    "chaturbate",
+    "stripchat",
+    "brazzers",
+    "eporner",
+    "hqporner",
+    "beeg",
+    "tnaflix",
+    "motherless",
+    "rule34",
+    "nhentai",
+    "hanime"
+  )
 
   /**
    * Stay Focused's own host pattern (`Lum4.i` in `11classess.dex`): the host must end with a
@@ -80,12 +113,35 @@ object AdultFilter {
       .toSet()
   }
 
-  /** True when [host] is a blocked adult domain, or a subdomain of one. */
+  /**
+   * True when [host] is a blocked adult domain, a subdomain of one, or any domain whose
+   * labels carry an adult brand root (mirrors and numbered clones included).
+   */
   fun isAdultHost(host: String): Boolean {
     val normalized = normalizeDomain(host)
     if (normalized.isEmpty()) return false
+    if (hasAdultBrandLabel(normalized)) return true
     val set = domains
     return set.isNotEmpty() && isBlockedHost(normalized, set)
+  }
+
+  /**
+   * True when one host label carries an adult brand root.
+   *
+   * Every label except the public suffix is checked, so `xhamster46.desicategories.com`,
+   * `xhamster19.com` and `amp.xhamp.net` all block while a TLD can never match on its own.
+   * The check is per label, not per host: `notxhamster.example` is a label that carries the
+   * root and is blocked too, which is the fail-closed choice for a filter like this one.
+   */
+  private fun hasAdultBrandLabel(host: String): Boolean {
+    val labels = host.split('.')
+    // The last label is the TLD / public suffix; a brand root never decides on it alone.
+    for (index in 0 until labels.size - 1) {
+      val label = labels[index]
+      if (label.isEmpty()) continue
+      if (ADULT_BRAND_STEMS.any { stem -> label.contains(stem) }) return true
+    }
+    return false
   }
 
   /**

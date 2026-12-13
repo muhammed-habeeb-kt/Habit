@@ -115,6 +115,28 @@ class HabitAccessibilityService : AccessibilityService() {
   /** Outlives [stopPrivateProbes], so the connect-time proof is never cancelled. */
   private val capabilityHandler = Handler(Looper.getMainLooper())
 
+  /**
+   * Stay Focused's `Lnf.run` loop: every 300 ms, for as long as the service is connected,
+   * the browser on screen is read again. The `finally` re-post is unconditional, so one bad
+   * node, one refused root or one exception can never end the loop — that "the scanner just
+   * stopped" failure is exactly what made blocking die once screen recording started.
+   */
+  private val browserGuardHandler = Handler(Looper.getMainLooper())
+  @Volatile private var browserGuardRunning = false
+  private val browserGuardTick = object : Runnable {
+    override fun run() {
+      try {
+        browserGuardPass()
+      } catch (error: Throwable) {
+        Log.w(TAG, "Browser guard tick failed: ${error.message}")
+      } finally {
+        if (browserGuardRunning) {
+          browserGuardHandler.postDelayed(this, BROWSER_GUARD_INTERVAL_MS)
+        }
+      }
+    }
+  }
+
   override fun onServiceConnected() {
     super.onServiceConnected()
     try {
@@ -124,6 +146,9 @@ class HabitAccessibilityService : AccessibilityService() {
       // UI is never opened.
       HabitStore.clearAiDebugSessionDir(this)
       HabitGuard.attach(this)
+      // The 300 ms browser guard runs for the whole life of the connection, independent of
+      // accessibility events and of the 1 s foreground ticker.
+      startBrowserGuardLoop()
       // Starts the keep-alive only when protection (or an unlock timer) needs it.
       HabitUnlock.resumeAfterBoot(this)
       // If Habit was enabled while a watched app was already open, no window change
@@ -258,7 +283,9 @@ class HabitAccessibilityService : AccessibilityService() {
     pendingContentEvent = copy
     recycleEventQuietly(superseded)
 
-    val now = SystemClock.uptimeMillis()
+    // One clock only: elapsedRealtime everywhere, never a mix with uptimeMillis (uptime
+    // stops in deep sleep, which made the throttle behave differently across a sleep).
+    val now = SystemClock.elapsedRealtime()
     if (now - lastContentScanAt < CONTENT_SCAN_THROTTLE_MS) {
       urlScanHandler.removeCallbacks(flushContentScan)
       urlScanHandler.postDelayed(flushContentScan, CONTENT_SCAN_DEBOUNCE_MS)
@@ -274,7 +301,7 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun flushPendingContentScan() {
     val event = pendingContentEvent ?: return
     pendingContentEvent = null
-    lastContentScanAt = SystemClock.uptimeMillis()
+    lastContentScanAt = SystemClock.elapsedRealtime()
     offerUrlScan(event)
   }
 
@@ -1030,7 +1057,9 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun browserIsInFront(pkg: String): Boolean {
     val front = foregroundPackage()
-    if (front != null) return front == pkg
+    // An overlay (screen recorder, shade, keyboard) does not mean the user left the browser:
+    // it belongs to the browser underneath, exactly like [isTransientOverlay] says.
+    if (front != null && !isTransientOverlay(front)) return front == pkg
     if (lastBrowserFrontPackage == pkg) return true
     return browserRoots(pkg).isNotEmpty()
   }
@@ -1075,6 +1104,15 @@ class HabitAccessibilityService : AccessibilityService() {
     if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return false
     if (source == null) return false
     if (insideWebView(source)) return false
+    // Stay Focused's rule reads the bar unless the field really is focused *and* a keyboard
+    // is up. A toolbar Chromium left `isFocused == true` on with the keyboard gone is a
+    // loaded page, not typing, so it is read and blocked instead of skipped.
+    val focused = try {
+      source.isFocused
+    } catch (error: Throwable) {
+      false
+    }
+    if (!focused) return false
     return hasInputMethodWindow()
   }
 
@@ -1112,13 +1150,15 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Screenshot-free private-mode re-check for the 1 s foreground ticker.
+   * Screenshot-free private-mode re-check, kept for the 1 s foreground ticker.
    *
    * A browser can swap a tab inside the same activity without emitting any accessibility
    * window change (a tab-strip swipe, a restored session), so the native private chrome is
-   * read on the same rhythm as the AI cascade. No probe is armed here: an ordinary page
-   * costs one node walk and no screenshot at all, while a private tab that renders its own
-   * new-tab ids or sentences is caught on the next second.
+   * read on a fixed rhythm. There is deliberately **no** `takeScreenshot` here any more:
+   * Stay Focused never captures a frame, and a capture every second on HyperOS contends
+   * with the screen recorder, stalls its callback executor and is what took browser scanning
+   * down with it. The staged `FLAG_SECURE` probes still run from events (a window change or
+   * a chrome tap), never from this tick.
    */
   fun pollIncognitoGuard() {
     try {
@@ -1130,17 +1170,7 @@ class HabitAccessibilityService : AccessibilityService() {
         if (browserOnScreen(pkg)) blockPrivateTab()
         return
       }
-      if (scanPrivateModeWindows(pkg)) return
-      // A private tab is also the one browser state that shows no address: its toolbar is
-      // empty and, on HyperOS, its frame captures as pure black instead of being refused.
-      // So while the browser in front exposes no navigated host, the poll takes that one
-      // look itself, once a second, instead of waiting for a refusal code that this device
-      // never sends. A normal page always shows its host, which is why ordinary browsing
-      // costs no screenshot at all here, and a watched website keeps the capture quota for
-      // the AI cascade.
-      if (currentNavigatedHost(pkg) == null && !AiVisualScanner.isRunningForPackage(pkg)) {
-        probeSecureBrowserWindow(pkg)
-      }
+      scanPrivateModeWindows(pkg)
     } catch (error: Throwable) {
       Log.w(TAG, "Incognito poll failed: ${error.message}")
     }
@@ -1393,17 +1423,16 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Notes the app the latest event came from. A browser is remembered; any other real app
-   * (Habit's own UI included) clears the latch, so the watchdog never probes the display
-   * after the user left the browser.
+   * Latches the browser in front, and only ever lets a *real* app switch clear it.
+   *
+   * An overlay event — the screen recorder's timer, the notification shade, a keyboard, a
+   * permission dialog, Habit's own block screen — says nothing about which browser the user
+   * is on, so it never clears the latch. Clearing it there was Bug 1: 30 seconds into a
+   * recording every scan found no browser and the page stayed open.
    */
   private fun noteBrowserFront(eventPackage: String) {
     if (isBrowserPackage(eventPackage)) {
       lastBrowserFrontPackage = eventPackage
-      return
-    }
-    if (eventPackage == packageName) {
-      lastBrowserFrontPackage = null
       return
     }
     if (eventPackage.isEmpty() || isTransientOverlay(eventPackage)) return
@@ -1452,21 +1481,12 @@ class HabitAccessibilityService : AccessibilityService() {
    * still loading. Only the URL bar is read; the window title is the page title, not a URL.
    *
    * Used to arm the watched-website AI scanner, where a search page is a legitimate place
-   * to scan. The adult blocklist uses [currentNavigatedHost] instead, which refuses a query.
+   * to scan. The adult blocklist uses `AdultFilter.navigatedHost` instead, which refuses a
+   * query.
    */
   private fun currentBrowserHost(pkg: String, preferredText: String? = null): String? =
     browserUrlBarTexts(pkg, preferredText).firstNotNullOfOrNull { text ->
       AdultFilter.hostOf(text)
-    }
-
-  /**
-   * Host of the page the browser actually navigated to, or null while the toolbar shows a
-   * search query, an empty field or nothing at all. Only this value may decide an adult
-   * block: a query the user is typing or searching with is never a navigation target.
-   */
-  private fun currentNavigatedHost(pkg: String, preferredText: String? = null): String? =
-    browserUrlBarTexts(pkg, preferredText).firstNotNullOfOrNull { text ->
-      AdultFilter.navigatedHost(text)
     }
 
   /**
@@ -1516,7 +1536,10 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun isTransientOverlay(pkg: String): Boolean =
     pkg == packageName ||
       pkg == SYSTEM_UI_PACKAGE ||
-      pkg in TRANSIENT_OVERLAY_PACKAGES ||
+      // A Settings package is never an overlay, even when it ships in the set above:
+      // MIUI keeps its Settings in com.miui.securitycenter, and the tamper shield, the
+      // foreground ticker and the AI router all have to see it as the app in front.
+      (pkg in TRANSIENT_OVERLAY_PACKAGES && !isSettingsPackage(pkg)) ||
       pkg.contains("inputmethod", ignoreCase = true) ||
       pkg.contains("keyboard", ignoreCase = true) ||
       pkg.endsWith(".input", ignoreCase = true)
@@ -2318,6 +2341,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     stopTamperWatch()
     stopPrivateProbes()
+    stopBrowserGuardLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.stop()
@@ -2328,6 +2352,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onDestroy() {
     stopTamperWatch()
     stopPrivateProbes()
+    stopBrowserGuardLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.release()
@@ -2383,31 +2408,93 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * The once-a-second adult-URL check, independent of accessibility events.
+   * One adult-URL / private-mode pass over every visible browser.
    *
-   * A browser normally emits an event for every navigation, and [scanPage] reacts to them.
-   * This is the safety net for the case where it does not (a renderer that goes quiet, a
-   * restored tab, a dropped event while the phone was busy): the toolbar of the browser in
-   * front is read on the same rhythm as the AI cascade and the private-tab poll, so an adult
-   * domain cannot stay loaded for more than about a second. One node walk, no screenshot.
+   * Stay Focused's `Lnf` loop runs this every 300 ms with no throttle of its own, and this
+   * is the same idea: the toolbar is read from the live windows, so a browser that stops
+   * emitting accessibility events — a quiet renderer, a restored tab, a screen-recorder
+   * overlay holding the focus — still cannot keep an adult page loaded. One node walk, no
+   * frame.
    */
   fun pollBrowserGuard() {
     try {
-      if (!HabitStore.state(this).protectionEnabled) return
-      // Stateless front detection: the live windows decide, never the browser latch.
-      val pkg = frontAppPackage() ?: return
-      if (!isBrowserPackage(pkg)) return
-      // Seeing the browser here is the same evidence an accessibility event gives, so the
-      // private-tab probe latch is re-asserted from this path as well.
-      noteBrowserFront(pkg)
-      val host = browserUrlBarTexts(pkg)
-        .mapNotNull { text -> AdultFilter.navigatedHost(text) }
-        .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
-        ?: return
-      HabitGuard.onBlockedHost(this, host, pkg)
+      browserGuardPass()
     } catch (error: Throwable) {
       Log.w(TAG, "Browser URL poll failed: ${error.message}")
     }
+  }
+
+  /** The body of the 300 ms loop and of the 1 s foreground tick. */
+  private fun browserGuardPass() {
+    if (!HabitStore.state(this).protectionEnabled) return
+    val browsers = findVisibleBrowserPackages()
+    if (browsers.isEmpty()) return
+    val guardIncognito = incognitoGuardNeeded()
+    for (pkg in browsers) {
+      if (guardIncognito) {
+        if (pkg in ALWAYS_PRIVATE_BROWSERS) {
+          if (browserOnScreen(pkg)) blockPrivateTab()
+          continue
+        }
+        // A private tab is blocked even when its toolbar is empty: the native badges and
+        // the empty-tab sentences are enough, and this walk never reads page text.
+        if (scanPrivateModeWindows(pkg)) continue
+      }
+      val host = browserUrlBarTexts(pkg)
+        .mapNotNull { text -> AdultFilter.navigatedHost(text) }
+        .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
+        ?: continue
+      HabitGuard.onBlockedHost(this, host, pkg)
+    }
+  }
+
+  /**
+   * Every browser with a window on screen right now.
+   *
+   * [frontAppPackage] answers first and already skips transient overlays, so the screen
+   * recorder's floating timer, the shade or a keyboard can never hide the browser that owns
+   * the screen. The live window list is then walked for the rest: a browser window is never
+   * dropped just because an overlay window sits above it. A full-screen app of *another*
+   * package does hide the browser, so a covered browser is only scanned while it really is
+   * the app in front; split-screen and floating windows are read whenever they share the
+   * display.
+   */
+  private fun findVisibleBrowserPackages(): List<String> {
+    val found = LinkedHashSet<String>()
+    val front = frontAppPackage()
+    val frontIsBrowser = front != null && isBrowserPackage(front)
+    if (front != null && frontIsBrowser) found.add(front)
+    try {
+      currentWindowList()?.forEach { window ->
+        if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return@forEach
+        if (isTinyWindow(window)) return@forEach
+        val owner = packageOfWindow(window) ?: return@forEach
+        if (!isBrowserPackage(owner)) return@forEach
+        if (frontIsBrowser) {
+          found.add(owner)
+          return@forEach
+        }
+        val bounds = Rect()
+        window.getBoundsInScreen(bounds)
+        if (isPartialWindow(bounds)) found.add(owner)
+      }
+    } catch (error: Throwable) {
+      Log.w(TAG, "Browser window walk failed: ${error.message}")
+    }
+    return found.toList()
+  }
+
+  /** Starts the unconditional 300 ms guard loop; calling it twice is harmless. */
+  private fun startBrowserGuardLoop() {
+    if (browserGuardRunning) return
+    browserGuardRunning = true
+    browserGuardHandler.removeCallbacks(browserGuardTick)
+    browserGuardHandler.postDelayed(browserGuardTick, BROWSER_GUARD_INTERVAL_MS)
+  }
+
+  private fun stopBrowserGuardLoop() {
+    browserGuardRunning = false
+    browserGuardHandler.removeCallbacks(browserGuardTick)
   }
 
   /**
@@ -2509,6 +2596,11 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val TAG = "HabitA11y"
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
     private const val ROUTE_INTERVAL_MS = 1_000L
+    /**
+     * Stay Focused's own loop interval (`Lnf.run`, `0x012c` = 300 ms). The browser guard
+     * re-reads the visible browser's toolbar on this rhythm, independent of events.
+     */
+    private const val BROWSER_GUARD_INTERVAL_MS = 300L
     /** Content changes closer together than this are coalesced into one trailing scan. */
     private const val CONTENT_SCAN_THROTTLE_MS = 250L
     /** Trailing-edge delay of that throttle: the burst's final event is never dropped. */
@@ -2608,7 +2700,14 @@ class HabitAccessibilityService : AccessibilityService() {
 
     /**
      * Overlay packages that are never treated as a different foreground app: the system UI
-     * (notification shade, volume panel) and the common soft keyboards.
+     * (notification shade, volume panel), the common soft keyboards, the permission
+     * controllers and — the one that mattered on device — MIUI's screen recorder.
+     *
+     * The screen recorder paints a floating timer that republishes itself every second
+     * (`00:01`, `00:02`, …) with `packageName = com.miui.screenrecorder`. Treating that as a
+     * real app switch is exactly what killed blocking: the browser latch was cleared, the
+     * front browser disappeared and every later scan was skipped. An overlay belongs to the
+     * app underneath it and must never replace it.
      */
     private val TRANSIENT_OVERLAY_PACKAGES = setOf(
       // Framework popup menus and toasts report `android`; they belong to the app below.
@@ -2621,7 +2720,20 @@ class HabitAccessibilityService : AccessibilityService() {
       "com.miui.inputmethod",
       "com.baidu.input",
       "com.sohu.inputmethod.sogou",
-      "com.iflytek.inputmethod"
+      "com.iflytek.inputmethod",
+      // MIUI / HyperOS screen recorder and its floating timer overlay.
+      "com.miui.screenrecorder",
+      // Permission dialogs: they cover the app and belong to it, not to a new app.
+      "com.google.android.permissioncontroller",
+      "com.android.permissioncontroller",
+      // Play services overlays (sign-in prompts, updates) and MIUI security popups.
+      "com.google.android.gms",
+      "com.lbe.security.miui",
+      // MIUI's Settings host also renders package dialogs; [isTransientOverlay] keeps it a
+      // real foreground app, because it hosts the accessibility switch the shield guards.
+      "com.miui.securitycenter",
+      // Habit itself, under any application id it has shipped with.
+      "com.habit.guardian"
     )
 
     /**

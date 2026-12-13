@@ -26,11 +26,21 @@ object HabitGuard {
   private const val TAMPER_KICK_COOLDOWN_MS = 400L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
   /**
-   * The page a blocked browser tab is overwritten with. Stay Focused's `e`/`f` reset the
-   * tracked URL to a safe address before the block screen appears; `sfb=blk` is the marker
-   * the host extractor ignores, so the redirect itself can never look like a new adult page.
+   * The page a blocked browser tab is overwritten with.
+   *
+   * It used to carry `?sfb=blk`, and six redirects in a row made Google answer with its
+   * "unusual traffic" reCAPTCHA page (seen at 00:07 of the real-device recording): the
+   * block then left the user on a CAPTCHA instead of a clean page. The bare home page has
+   * the host `google.com`, which is never in [AdultFilter], so the redirect is still a safe
+   * page while Google sees nothing unusual.
    */
-  private const val SAFE_REDIRECT_URL = "https://www.google.com/?sfb=blk"
+  private const val SAFE_REDIRECT_URL = "https://www.google.com"
+  /**
+   * Minimum spacing between browser blocks. Stay Focused's loop looks every 300 ms, and one
+   * redirect every 400 ms already outruns the browser's own navigation; a longer window
+   * would swallow a real second block, so nothing is suppressed after 400 ms.
+   */
+  private const val BROWSER_BLOCK_GUARD_MS = 400L
   /**
    * Retry delay for a block screen the window manager refused once.
    */
@@ -45,6 +55,7 @@ object HabitGuard {
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
   @Volatile private var lastIncognitoAt = 0L
+  @Volatile private var lastBrowserBlockAt = 0L
 
   fun attach(service: HabitAccessibilityService) {
     this.service = service
@@ -66,16 +77,20 @@ object HabitGuard {
    * text, window titles and search queries never reach this point, so looking an adult term
    * up on a search engine is allowed and only opening an adult domain blocks.
    *
-   * There is deliberately **no** time-based suppression here. Stay Focused's block path
-   * (`l3->run` in 11classess.dex) fires Back + Home for every matching event; every window
-   * that was added on top of it — a 5 s attempt dedupe, an 800 ms in-flight guard, a
-   * "block screen is already up" check — is one more way for a real block to be swallowed,
-   * which is exactly the failure real-device testing kept reproducing. Only the daily
-   * *counter* is deduped, so one visit adds one attempt.
+   * The only timing gate is a 400 ms in-flight guard, so the 300 ms scanner loop cannot
+   * stack two redirects inside one navigation. It is deliberately short: after 400 ms an
+   * adult host still in the toolbar blocks again, which is what keeps a tab the user
+   * switched back to from surviving. A 5 s attempt dedupe or an 800 ms window — the guards
+   * that used to exist — swallowed exactly those real blocks. Only the daily *counter* is
+   * deduped, so one visit adds one attempt.
    */
   fun onBlockedHost(context: Context, host: String, browserPackage: String? = null) {
     if (!HabitStore.state(context).protectionEnabled) return
     if (!AdultFilter.isAdultHost(host)) return
+
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) return
+    lastBrowserBlockAt = now
 
     val counted = HabitStore.registerAttempt(context, host)
     val total = counted ?: HabitStore.attemptsToday(context)
@@ -89,13 +104,16 @@ object HabitGuard {
    * `setPackage` + `Browser.EXTRA_APPLICATION_ID` + `FLAG_ACTIVITY_NEW_TASK` is Stay
    * Focused's exact intent (`AppLaunchTrackerService->e`, `0018..001c`): the extras make
    * Chromium-based browsers replace the current tab instead of opening another one, which
-   * is what left the adult page loaded behind a new `google.com/?sfb=blk` tab before.
+   * is what left the adult page loaded behind a new tab before. `create_new_tab = false` is
+   * the extra Chromium honours for that replacement, so the blocked history entry is gone
+   * too instead of sitting one Back away.
    */
   private fun redirectBrowserTab(context: Context, browserPackage: String): Boolean {
     return try {
       val intent = Intent(Intent.ACTION_VIEW, Uri.parse(SAFE_REDIRECT_URL)).apply {
         setPackage(browserPackage)
         putExtra(Browser.EXTRA_APPLICATION_ID, browserPackage)
+        putExtra("create_new_tab", false)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
       context.startActivity(intent)

@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-12-13 (Part 42: Stay Focused's event gate, safe-tab redirect, exact host extractor)_
+_Last updated: 2026-12-13 (Part 43: 300 ms `Lnf` guard loop, screen-recorder overlays, adult brand stems)_
 
 ## Product
 
@@ -714,6 +714,39 @@ longer trusts `rootInActiveWindow` alone.
   URL reset (`H` = the configured blocked page, `G` cleared) plus that `ACTION_VIEW` intent
   for the browser package. `FLAG_ACTIVITY_CLEAR_TOP`, which the old redirect also set, is
   gone: the DEX sets only `FLAG_ACTIVITY_NEW_TASK`.
+- [x] Part 43 — Blocking survives screen recording and every mirror clone. Three real-device
+  failures, one shape: state and cadence that a non-app overlay could break. **(1) Overlays
+  are not app switches.** `com.miui.screenrecorder` (the floating `00:01` timer that republishes
+  itself once a second), `android`, the permission controllers, Play Services, MIUI's security
+  component and Habit itself joined `TRANSIENT_OVERLAY_PACKAGES`; `isTransientOverlay` still
+  returns **false** for any Settings package (MIUI keeps Settings in `com.miui.securitycenter`,
+  and the tamper shield / ticker / AI router must see it as the app in front). `noteBrowserFront`
+  now ignores every overlay instead of clearing the browser latch, `browserIsInFront` treats an
+  overlay above the browser as still the browser, and the AI router resolves the real app from
+  the event package. That clearing was why blocking worked for ~30 seconds and then stopped the
+  moment recording started. **(2) Stay Focused's `Lnf` loop is back.** A `browserGuardHandler`
+  loop runs `browserGuardPass` every **300 ms** for the whole service connection, re-posts
+  unconditionally in `finally` (one bad node can never end the loop), and re-reads the toolbar of
+  `findVisibleBrowserPackages()` — the front window through `frontAppPackage` (which skips
+  overlays) plus every browser window in `service.windows`, never dropped because an overlay sits
+  above it. `pollIncognitoGuard` and `pollBrowserGuard` no longer own the rhythm. **(3) No screenshot in the
+  ticker.** The once-a-second `takeScreenshot` look inside `pollIncognitoGuard` is deleted
+  (Stay Focused never captures a frame); private tabs are caught by `scanPrivateModeWindows`
+  in the same 300 ms pass, and the staged `FLAG_SECURE` probes still fire from window changes /
+  chrome taps only, so the recorder never contends with a capture every second. **(4) Timestamps**
+  are `SystemClock.elapsedRealtime()` everywhere — the content-scan throttle was the last
+  `uptimeMillis` holdout, which stops during deep sleep. The typed-address rule now also
+  requires the text-changed source to be focused. **(5) Block timing** — `onBlockedHost` has a
+  single **400 ms** in-flight guard (the 300 ms loop cannot stack redirects; nothing is ever
+  suppressed after 400 ms), and the redirect is `https://www.google.com` without the
+  `?sfb=blk` query, because six `?sfb=blk` redirects made Google answer with its “unusual
+  traffic” reCAPTCHA (real-device recording, 00:07). `create_new_tab=false` keeps the tab
+  replacement. **(6) Mirror domains.** `AdultFilter` now blocks any host label containing an
+  adult brand root (`xhamster`, `xhamp`, `xvideos`, `xnxx`, `pornhub`, `redtube`, `youporn`,
+  `spankbang`, `xmaster`, `chaturbate`, `stripchat`, `brazzers`, `eporner`, `hqporner`,
+  `beeg`, `tnaflix`, `motherless`, `rule34`, `nhentai`, `hanime`) on top of the list, so
+  `xhamster46.desicategories.com`, `xhamster19.com`, `xhamster2.com` and `amp.xhamp.net`
+  block like the canonical site; the public-suffix label is never matched on its own.
 - [x] Part 41 — Ported Stay Focused's own pipeline from `11classess.dex` instead of
   patching ours again. Read from the bytecode (`AccessibilityService->onAccessibilityEvent`,
   `->c`, `->d`, `l3->run`, `l3->a/b/c`, `AppLaunchTrackerService->e`):
@@ -962,6 +995,13 @@ Part 41 changes Kotlin only (Back + Home instead of the redirect, no block suppr
 `habit-url-scan` worker with no throttle, the bottom-up SF URL search), so the development
 APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
 does not need to be toggled off and on.
+
+Part 43 changes Kotlin only (the 300 ms `Lnf` guard loop, the transient-overlay package set and
+latch rules, the screenshot-free incognito tick, the 400 ms block guard, the `google.com`
+redirect and the adult brand stems), so the development APK must be rebuilt. The manifest and
+the accessibility XML are unchanged, so the service does not need to be toggled off and on —
+but restart Habit's accessibility service once after installing so the new 300 ms loop runs
+from a fresh connection.
 
 Part 42 changes Kotlin only (the 250 ms / 300 ms trailing content gate, the IME typing rule,
 the exact `Lum4.i` host extractor and the safe-tab redirect with `Browser.EXTRA_APPLICATION_ID`),
