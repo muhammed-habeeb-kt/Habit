@@ -1,7 +1,10 @@
 package com.payjoy.status
 
 import android.util.LruCache
+import java.net.URI
 import java.net.URLDecoder
+import java.util.Locale
+import java.util.regex.Pattern
 
 /**
  * Offline matcher for the adult domain blocklist.
@@ -33,6 +36,20 @@ object AdultFilter {
 
   /** Mobile prefixes that address the same site as the bare host. */
   private val MOBILE_PREFIXES = listOf("www.", "m.", "mobile.")
+
+  /**
+   * Stay Focused's own host pattern (`Lum4.i` in `11classess.dex`): the host must end with a
+   * letter and be followed by a real path / query / fragment separator, so a word, a query
+   * or a half-typed host can never be read as an address.
+   */
+  private val STAY_FOCUSED_URL_PATTERN: Pattern = Pattern.compile(
+    "^\\u200E?(?:https?://)?((?:[\\p{L}\\p{N}_-]+\\.)+\\p{L}[\\p{L}\\p{N}-]+(?::\\d+)?)[/?#]"
+  )
+
+  /** The exact extractor's own cache, sized like the DEX's `LruCache(200)`. */
+  private val stayFocusedHostCache = LruCache<String, String>(STAY_FOCUSED_CACHE_SIZE)
+
+  private const val STAY_FOCUSED_CACHE_SIZE = 200
 
   /**
    * Every distinct URL bar text is normalized once. The accessibility service sees the same
@@ -120,14 +137,67 @@ object AdultFilter {
    * target and can never block. `https://web.telegram.org/a/#123` becomes
    * `web.telegram.org`.
    */
-  fun navigatedHost(value: String): String? {
-    val text = value.trim().replace(LEFT_TO_RIGHT_MARK, "")
-    if (text.isEmpty()) return null
-    // A URL bar also shows the running search query while the user types ("xhamster 2025
-    // most viewed video"), so anything holding whitespace is a query rather than a
-    // navigation target and can never block.
-    if (text.any { it.isWhitespace() }) return null
-    return hostOf(text)
+  fun navigatedHost(value: String): String? = extractStayFocusedHost(value)
+
+  /**
+   * Stay Focused's exact host extractor (`Lum4.i`, `0000..006c`), ported line for line.
+   *
+   * The rules are the DEX's own:
+   *  - nothing without a dot is an address;
+   *  - the safe redirect page (`sfb=blk`) is never a navigation target;
+   *  - text with a space before its first slash is a search query, not a URL;
+   *  - the host comes from [STAY_FOCUSED_URL_PATTERN] first, then from `java.net.URI`;
+   *  - `www.` / `m.` / `mobile.` are the same site, and the last label must hold a real TLD.
+   *
+   * The result is cached per input string, with `""` as the "no host" sentinel because an
+   * `LruCache` cannot store nulls.
+   */
+  fun extractStayFocusedHost(rawInput: String?): String? {
+    if (rawInput == null) return null
+    val trimmedInput = rawInput.trim()
+    if (trimmedInput.isEmpty() || !trimmedInput.contains(".")) return null
+    if (trimmedInput.contains("sfb=blk", ignoreCase = true)) return null
+    // Reject multi-word search queries that have spaces before the first slash.
+    val firstSpace = trimmedInput.indexOf(' ')
+    val firstSlash = trimmedInput.indexOf('/')
+    if (firstSpace != -1 && (firstSlash == -1 || firstSpace < firstSlash)) return null
+
+    val cached = stayFocusedHostCache.get(trimmedInput)
+    if (cached != null) return if (cached.isEmpty()) null else cached
+
+    var candidate = trimmedInput
+    val matcher = STAY_FOCUSED_URL_PATTERN.matcher(candidate)
+    if (matcher.find()) {
+      candidate = matcher.group(1) ?: candidate
+    }
+    if (!candidate.contains("://")) {
+      candidate = "http://$candidate"
+    }
+    candidate = candidate.replace("\u200e", "").replace("\u200E", "")
+    val host = try {
+      val uri = URI(candidate)
+      uri.host ?: uri.authority
+    } catch (error: Throwable) {
+      null
+    }
+    if (host.isNullOrBlank() || !host.contains(".")) {
+      stayFocusedHostCache.put(trimmedInput, "")
+      return null
+    }
+    val normalized = host
+      .lowercase(Locale.ROOT)
+      .trim()
+      .replaceFirst(Regex("^www\\."), "")
+      .replaceFirst(Regex("^m\\."), "")
+      .replaceFirst(Regex("^mobile\\."), "")
+    // Verify a valid TLD (at least 2 characters after the last dot).
+    val lastDot = normalized.lastIndexOf('.')
+    if (lastDot <= 0 || lastDot >= normalized.length - 2) {
+      stayFocusedHostCache.put(trimmedInput, "")
+      return null
+    }
+    stayFocusedHostCache.put(trimmedInput, normalized)
+    return normalized
   }
 
   /**

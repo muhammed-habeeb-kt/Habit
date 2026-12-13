@@ -1,15 +1,16 @@
 # Habit — project notes
 
-_Last updated: 2026-12-12 (Part 41: Stay Focused's Back + Home block, worker-thread URL scan)_
+_Last updated: 2026-12-13 (Part 42: Stay Focused's event gate, safe-tab redirect, exact host extractor)_
 
 ## Product
 
 Habit blocks 18+ (adult) websites on the phone, like the Stay Focused app. An Android
 AccessibilityService watches browsers (Chrome, Mi Browser, Samsung Internet, Firefox, Brave,
 Edge, Opera, DuckDuckGo), reads the URL bar of the page that actually loaded, and on a match
-with the adult-domain blocklist it presses Back and Home and shows a Block Screen (well under
-a second). Typing or searching never blocks — only a URL bar that holds an adult domain does,
-which includes Chromium's autocomplete of one.
+with the adult-domain blocklist it overwrites the tab with a safe page and shows a Block
+Screen (well under a second); watched apps and private tabs are closed with Back + Home.
+Typing or searching never blocks — only a URL bar that holds an adult domain does, which
+includes Chromium's autocomplete of one.
 
 Modes:
 
@@ -690,6 +691,29 @@ longer trusts `rootInActiveWindow` alone.
   (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
   not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
   again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
+- [x] Part 42 — The DEX's event gate, host extractor and browser block, ported exactly.
+  (1) `onAccessibilityEvent` now applies Stay Focused's own gate: window-state and text
+  changes are queued at once, while content changes are throttled to 250 ms with a 300 ms
+  trailing-edge debounce that keeps the burst's newest event, so the final event after Enter
+  or a tab switch is scanned instead of being dropped by a blind skip. (2) The typing rule
+  is the DEX's: the bar is only treated as being typed into when a `TYPE_VIEW_TEXT_CHANGED`
+  comes from browser chrome (not a WebView) while a `TYPE_INPUT_METHOD` window is on screen;
+  in every other case `:id/url_bar` is read even if Chromium left `isFocused == true`, and a
+  WebView-sourced event still reads the toolbar through `rootInActiveWindow` and every
+  browser window. (3) `AdultFilter.extractStayFocusedHost` is `Lum4.i` line for line —
+  `LruCache(200)`, the `[/?#]`-anchored host pattern, `sfb=blk` rejection, the space-before-
+  slash query rule, `java.net.URI` host/authority, `www.`/`m.`/`mobile.` stripping and the
+  TLD length check — and `navigatedHost` is now just that extractor. (4) A browser block is
+  `AppLaunchTrackerService->e` again: `ACTION_VIEW` at `google.com/?sfb=blk` with
+  `setPackage(browser)`, `Browser.EXTRA_APPLICATION_ID` and `FLAG_ACTIVITY_NEW_TASK` so the
+  adult tab is overwritten in place, the block screen goes up in the same frame, and neither
+  Back nor the racing `+350 ms` (or later) Home is fired — only `← Go back` dismisses the
+  screen and presses Home, with Home still reserved for an overlay window that was refused.
+  This corrects Part 41's reading: the Back + Home sequence at the end of `l3->run` is the
+  app / Settings path (it runs after `cx3->c`), while the browser URL block is `e`'s tracked
+  URL reset (`H` = the configured blocked page, `G` cleared) plus that `ACTION_VIEW` intent
+  for the browser package. `FLAG_ACTIVITY_CLEAR_TOP`, which the old redirect also set, is
+  gone: the DEX sets only `FLAG_ACTIVITY_NEW_TASK`.
 - [x] Part 41 — Ported Stay Focused's own pipeline from `11classess.dex` instead of
   patching ours again. Read from the bytecode (`AccessibilityService->onAccessibilityEvent`,
   `->c`, `->d`, `l3->run`, `l3->a/b/c`, `AppLaunchTrackerService->e`):
@@ -938,6 +962,11 @@ Part 41 changes Kotlin only (Back + Home instead of the redirect, no block suppr
 `habit-url-scan` worker with no throttle, the bottom-up SF URL search), so the development
 APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
 does not need to be toggled off and on.
+
+Part 42 changes Kotlin only (the 250 ms / 300 ms trailing content gate, the IME typing rule,
+the exact `Lum4.i` host extractor and the safe-tab redirect with `Browser.EXTRA_APPLICATION_ID`),
+so the development APK must be rebuilt. The manifest and the accessibility XML are unchanged,
+so the service does not need to be toggled off and on.
 
 Part 40 changes Kotlin only (stateless front-app detection, the poll that re-asserts the
 browser latch, unthrottled window-state scans, the always-fresh block screen and the

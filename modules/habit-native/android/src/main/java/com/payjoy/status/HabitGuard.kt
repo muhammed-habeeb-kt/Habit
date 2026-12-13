@@ -2,9 +2,12 @@ package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Browser
 import android.util.Log
 
 /**
@@ -22,6 +25,12 @@ object HabitGuard {
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 400L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
+  /**
+   * The page a blocked browser tab is overwritten with. Stay Focused's `e`/`f` reset the
+   * tracked URL to a safe address before the block screen appears; `sfb=blk` is the marker
+   * the host extractor ignores, so the redirect itself can never look like a new adult page.
+   */
+  private const val SAFE_REDIRECT_URL = "https://www.google.com/?sfb=blk"
   /**
    * Retry delay for a block screen the window manager refused once.
    */
@@ -72,6 +81,29 @@ object HabitGuard {
     val total = counted ?: HabitStore.attemptsToday(context)
 
     showBlockScreen(host, total, BlockSource.BROWSER, browserPackage)
+  }
+
+  /**
+   * Overwrites the blocked tab in place.
+   *
+   * `setPackage` + `Browser.EXTRA_APPLICATION_ID` + `FLAG_ACTIVITY_NEW_TASK` is Stay
+   * Focused's exact intent (`AppLaunchTrackerService->e`, `0018..001c`): the extras make
+   * Chromium-based browsers replace the current tab instead of opening another one, which
+   * is what left the adult page loaded behind a new `google.com/?sfb=blk` tab before.
+   */
+  private fun redirectBrowserTab(context: Context, browserPackage: String): Boolean {
+    return try {
+      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(SAFE_REDIRECT_URL)).apply {
+        setPackage(browserPackage)
+        putExtra(Browser.EXTRA_APPLICATION_ID, browserPackage)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      context.startActivity(intent)
+      true
+    } catch (error: Throwable) {
+      Log.w(TAG, "Browser tab redirect failed for $browserPackage: ${error.message}")
+      false
+    }
   }
 
   /**
@@ -309,18 +341,24 @@ object HabitGuard {
       // be dismissed before the block screen covers the display.
       if (multiWindow) currentService.dismissFloatingWindows()
 
-      // Stay Focused's exact escape (`l3->run`): performGlobalAction(1) then
-      // performGlobalAction(2) — Back, then Home. There is no ACTION_VIEW and no redirect
-      // intent at all. The redirect used to open google.com/?sfb=blk in a *new* tab (Brave
-      // honoured it as a fresh navigation) and left the adult tab loaded behind it, and a
-      // Home fired behind that pending intent dragged the browser back over the launcher.
-      // Back + Home simply removes the page from the screen every time; switching back to
-      // the adult tab fires a fresh window-state event, which is blocked again the same way.
-      try {
-        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-      } catch (error: Throwable) {
-        Log.w(TAG, "Escape action failed: ${error.message}")
+      var redirected = false
+      if (browserBlock) {
+        // Stay Focused's exact browser block: reset the tab to the safe page, then cover
+        // the display. Back is never fired at a browser (the safe page now sits in front of
+        // the adult page in that tab's history), and no Home is fired behind the pending
+        // intent either — an uncoordinated `+350 ms` Home raced the redirect and dragged the
+        // browser back over the launcher. Only the block screen's `← Go back` presses Home.
+        if (packageHint != null) redirected = redirectBrowserTab(currentService, packageHint)
+        if (!redirected) Log.w(TAG, "Browser refused the safe redirect — page left behind")
+      } else {
+        // Back, then Home, so a floating window or split half is gone before the block
+        // screen takes the display.
+        try {
+          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        } catch (error: Throwable) {
+          Log.w(TAG, "Escape action failed: ${error.message}")
+        }
       }
 
       val shown = showOverlay(currentService, attemptsToday, source)
@@ -375,7 +413,7 @@ object HabitGuard {
     return shown
   }
 
-  /** If the blocked content is still on screen, escape to the home screen instead. */
+  /** If the blocked app content is still in front, escape to the home screen instead. */
   private fun verifyLeftPage(
     packageHint: String?,
     overlayShown: Boolean,
@@ -384,11 +422,10 @@ object HabitGuard {
     val currentService = service ?: return
     try {
       if (browserBlock) {
-        // The adult tab is still loaded behind the block, so Back would walk straight into
-        // it: Home only, and only while the block screen is not covering the page already.
-        if (!isBlockScreenVisible() && currentService.stillOnAdultHost()) {
-          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-        }
+        // The tab was overwritten with the safe page and the block screen is covering the
+        // display, so nothing is fired here: a Home at this point can only race a redirect
+        // that is still landing. `← Go back` presses Home once the user asks to leave, and
+        // a refused block window already escaped to Home before this check runs.
         return
       }
       if (packageHint != null) {
@@ -406,13 +443,6 @@ object HabitGuard {
     } catch (error: Throwable) {
       Log.w(TAG, "verifyLeftPage failed: ${error.message}")
     }
-  }
-
-  /** True while the block screen is really attached to the display. */
-  fun isBlockScreenVisible(): Boolean = try {
-    overlay?.isShowing() == true
-  } catch (error: Throwable) {
-    false
   }
 
   /**
