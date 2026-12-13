@@ -31,12 +31,6 @@ import androidx.core.content.ContextCompat/**
  * never takes a screenshot, and nothing is stored except a per-day counter.
  */
 class HabitAccessibilityService : AccessibilityService() {
-  /**
-   * Browser events waiting for [urlScanWorker]. Bounded so a stuck worker can never grow the
-   * heap: the poll reads the live window every second regardless.
-   */
-  private val urlScanQueue = java.util.concurrent.LinkedBlockingQueue<AccessibilityEvent>(32)
-  @Volatile private var urlScanWorker: Thread? = null
   /** Drives the 250 ms content-changed throttle and its 300 ms trailing debounce. */
   private val urlScanHandler = Handler(Looper.getMainLooper())
   /** The last content-changed event that was scanned straight away (uptime clock). */
@@ -115,28 +109,6 @@ class HabitAccessibilityService : AccessibilityService() {
   /** Outlives [stopPrivateProbes], so the connect-time proof is never cancelled. */
   private val capabilityHandler = Handler(Looper.getMainLooper())
 
-  /**
-   * Stay Focused's `Lnf.run` loop: every 300 ms, for as long as the service is connected,
-   * the browser on screen is read again. The `finally` re-post is unconditional, so one bad
-   * node, one refused root or one exception can never end the loop — that "the scanner just
-   * stopped" failure is exactly what made blocking die once screen recording started.
-   */
-  private val browserGuardHandler = Handler(Looper.getMainLooper())
-  @Volatile private var browserGuardRunning = false
-  private val browserGuardTick = object : Runnable {
-    override fun run() {
-      try {
-        browserGuardPass()
-      } catch (error: Throwable) {
-        Log.w(TAG, "Browser guard tick failed: ${error.message}")
-      } finally {
-        if (browserGuardRunning) {
-          browserGuardHandler.postDelayed(this, BROWSER_GUARD_INTERVAL_MS)
-        }
-      }
-    }
-  }
-
   override fun onServiceConnected() {
     super.onServiceConnected()
     try {
@@ -146,9 +118,9 @@ class HabitAccessibilityService : AccessibilityService() {
       // UI is never opened.
       HabitStore.clearAiDebugSessionDir(this)
       HabitGuard.attach(this)
-      // The 300 ms browser guard runs for the whole life of the connection, independent of
-      // accessibility events and of the 1 s foreground ticker.
-      startBrowserGuardLoop()
+      // Stay Focused's browser engine owns URL detection from here: an event worker that
+      // keeps the last URL-bar text, plus its own 300 ms loop that never stops.
+      StayFocusedBrowserEngine.attach(this)
       // Starts the keep-alive only when protection (or an unlock timer) needs it.
       HabitUnlock.resumeAfterBoot(this)
       // If Habit was enabled while a watched app was already open, no window change
@@ -306,27 +278,22 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Queues one browser event for [urlScanWorker], which owns every URL read from now on.
+   * Queues one browser event for Stay Focused's worker (`Ll3`).
    *
-   * The event is copied with `AccessibilityEvent.obtain(event)`, so its `source` stays valid
-   * after the callback returns (the platform recycles the original). The worker recycles
-   * every copy it takes, and a full queue drops the copy instead of blocking the callback
-   * thread: the poll and the next event are the safety net, never the queue.
+   * The engine copies it with `AccessibilityEvent.obtain(event)`, so its `source` stays
+   * valid after the callback returns (the platform recycles the original), and its own
+   * single worker reads every URL from then on. A full queue drops the copy instead of
+   * blocking the callback thread: the 300 ms loop and the next event are the safety net,
+   * never the queue.
    */
   private fun enqueueUrlScan(event: AccessibilityEvent) {
-    val copy = try {
-      AccessibilityEvent.obtain(event)
-    } catch (error: Throwable) {
-      Log.w(TAG, "Could not copy browser event: ${error.message}")
-      return
-    }
-    offerUrlScan(copy)
+    StayFocusedBrowserEngine.offer(event)
   }
 
-  /** Queues one event this class already owns a copy of, and starts the worker if needed. */
+  /** Queues one event this class already owns a copy of. */
   private fun offerUrlScan(copy: AccessibilityEvent) {
-    if (!urlScanQueue.offer(copy)) recycleEventQuietly(copy)
-    ensureUrlScanWorker()
+    StayFocusedBrowserEngine.offer(copy)
+    recycleEventQuietly(copy)
   }
 
   private fun recycleEventQuietly(event: AccessibilityEvent?) {
@@ -335,55 +302,6 @@ class HabitAccessibilityService : AccessibilityService() {
       event.recycle()
     } catch (error: Throwable) {
       // Already recycled.
-    }
-  }
-
-  /** Starts the one URL worker thread, exactly like `AccessibilityService.u` in the DEX. */
-  private fun ensureUrlScanWorker() {
-    val running = urlScanWorker
-    if (running != null && running.isAlive) return
-    val worker = Thread({ urlScanLoop() }, "habit-url-scan")
-    worker.priority = Thread.MIN_PRIORITY
-    urlScanWorker = worker
-    worker.start()
-  }
-
-  /**
-   * The URL worker: takes one copied event at a time and scans the page it came from.
-   *
-   * It runs off the accessibility callback thread, so a slow node walk can never delay an
-   * event (or lose it), and it never touches an event it did not create.
-   */
-  private fun urlScanLoop() {
-    while (true) {
-      val event = try {
-        urlScanQueue.take()
-      } catch (error: InterruptedException) {
-        return
-      }
-      try {
-        if (HabitStore.state(this).protectionEnabled) {
-          val pkg = event.packageName?.toString()
-          if (pkg != null && isBrowserPackage(pkg)) {
-            val source = try {
-              event.source
-            } catch (error: Throwable) {
-              null
-            }
-            scanPage(pkg, source, event.eventType)
-          }
-        } else {
-          HabitGuard.hideOverlay()
-        }
-      } catch (error: Throwable) {
-        Log.w(TAG, "URL scan failed: ${error.message}")
-      } finally {
-        try {
-          event.recycle()
-        } catch (error: Throwable) {
-          // Already recycled.
-        }
-      }
     }
   }
 
@@ -1092,40 +1010,6 @@ class HabitAccessibilityService : AccessibilityService() {
     return false
   }
 
-  /**
-   * True only while the user is really typing an address.
-   *
-   * A text change whose source is browser chrome (not a WebView) while a soft keyboard is
-   * visible is typing, and Stay Focused never reads the bar then. Everything else — the
-   * Enter key, a tab switch, a page load, a focused toolbar with no keyboard on screen —
-   * reads `:id/url_bar` even when Chromium keeps `isFocused == true` on it.
-   */
-  private fun typingInUrlBar(source: AccessibilityNodeInfo?, eventType: Int): Boolean {
-    if (eventType != AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) return false
-    if (source == null) return false
-    if (insideWebView(source)) return false
-    // Stay Focused's rule reads the bar unless the field really is focused *and* a keyboard
-    // is up. A toolbar Chromium left `isFocused == true` on with the keyboard gone is a
-    // loaded page, not typing, so it is read and blocked instead of skipped.
-    val focused = try {
-      source.isFocused
-    } catch (error: Throwable) {
-      false
-    }
-    if (!focused) return false
-    return hasInputMethodWindow()
-  }
-
-  /**
-   * True while a soft keyboard window is on screen (`TYPE_INPUT_METHOD`). The live list is
-   * read directly, without rotating the package caches another scan may be using.
-   */
-  private fun hasInputMethodWindow(): Boolean = try {
-    windows?.any { window -> window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
-  } catch (error: Throwable) {
-    false
-  }
-
   private fun isWebViewClass(className: String): Boolean {
     if (className.isEmpty()) return false
     val lower = className.lowercase()
@@ -1199,7 +1083,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * package PackageManager resolved for an http VIEW intent. This is what makes private-tab
    * blocking browser-agnostic instead of an eight-package allowlist.
    */
-  private fun isBrowserPackage(pkg: String): Boolean {
+  internal fun isBrowserPackage(pkg: String): Boolean {
     // Apps that merely register an http VIEW filter (deep links, security suites, players)
     // are never browsers, whether or not they were discovered.
     if (pkg in NON_BROWSER_HTTP_EXCLUDES) return false
@@ -1498,7 +1382,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * signal, so a window that cannot be rooted is skipped. A split or floating browser still
    * reports the address of the page it shows.
    */
-  private fun browserUrlBarTexts(pkg: String, preferredText: String? = null): List<String> {
+  internal fun browserUrlBarTexts(pkg: String, preferredText: String? = null): List<String> {
     val texts = ArrayList<String>(3)
     if (!preferredText.isNullOrBlank()) texts.add(preferredText)
     val active = try {
@@ -1614,7 +1498,7 @@ class HabitAccessibilityService : AccessibilityService() {
    *  - Chromium's `:id/url_bar` can append status text after a space, which is not part of
    *    the address.
    */
-  private fun extractTextFromUrlNode(node: AccessibilityNodeInfo, matchedId: String): String? {
+  internal fun extractTextFromUrlNode(node: AccessibilityNodeInfo, matchedId: String): String? {
     if (matchedId.endsWith(INCOGNITO_BADGE_ID_SUFFIX)) {
       val visible = try {
         node.isVisibleToUser
@@ -1661,7 +1545,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * yields URL text: a hidden `:id/location_bar_incognito_badge` or an empty `:id/origin`
    * must never end the search before `:id/url_bar` has been checked.
    */
-  private fun findUrlNodeBottomUp(
+  internal fun findUrlNodeBottomUp(
     startNode: AccessibilityNodeInfo?,
     viewIds: List<String>
   ): Pair<AccessibilityNodeInfo, String>? {
@@ -2341,7 +2225,6 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     stopTamperWatch()
     stopPrivateProbes()
-    stopBrowserGuardLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.stop()
@@ -2352,7 +2235,6 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onDestroy() {
     stopTamperWatch()
     stopPrivateProbes()
-    stopBrowserGuardLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.release()
@@ -2360,141 +2242,27 @@ class HabitAccessibilityService : AccessibilityService() {
     super.onDestroy()
   }
 
-  /** Ends the URL worker and drops everything it still had queued. */
+  /** Ends the SF worker/loop and drops everything still queued. */
   private fun stopUrlScanWorker() {
-    val worker = urlScanWorker
-    urlScanWorker = null
-    worker?.interrupt()
+    StayFocusedBrowserEngine.detach()
     urlScanHandler.removeCallbacks(flushContentScan)
     recycleEventQuietly(pendingContentEvent)
     pendingContentEvent = null
-    while (true) {
-      val pending = urlScanQueue.poll() ?: break
-      recycleEventQuietly(pending)
-    }
   }
 
   /**
-   * Adult-domain check for the browser page in front.
+   * One adult-URL pass, forced by the 1 s foreground ticker.
    *
-   * Only the URL bar is read, focused or not. Nothing else is ever matched: not the event
-   * text, not the window title, not the page's own words. `AdultFilter.navigatedHost` is
-   * what keeps a search query harmless — a bar holding whitespace is a query, and a bar
-   * holding a bare word or a half-typed host yields no host at all — while the committed
-   * address of an adult domain blocks the moment it appears, however it got there.
-   */
-  private fun scanPage(pkg: String, source: AccessibilityNodeInfo?, eventType: Int = -1) {
-    // Stay Focused's typing rule, exactly as the DEX applies it: the user is only typing
-    // while a soft keyboard window is on screen AND the event came from the address bar
-    // itself. When the event source sits inside the WebView (the Enter key, a loaded page, a
-    // tab switch) or no IME window is visible, the address is read even if Chromium left
-    // `isFocused == true` on its toolbar node — that skipped read was the missed block.
-    if (typingInUrlBar(source, eventType)) return
-    // Bottom-up first, exactly like `AccessibilityService->c` in 11classess.dex: start at the
-    // event's own node and walk up to 60 ancestors, searching each ancestor's subtree for the
-    // browser's URL-bar ids. When that walk reaches a WebView — the Enter key and every tab
-    // switch report page content — [browserUrlBarTexts] still reads `:id/url_bar` from
-    // `rootInActiveWindow` and from every window of that browser, instead of stopping.
-    val hit = findUrlNodeBottomUp(source, urlBarIds(pkg))
-    val eventText = hit?.let { (node, viewId) -> extractTextFromUrlNode(node, viewId) }
-    // Every toolbar node is judged, not just the first one that parses: one stale node must
-    // never hide the address the other one already shows.
-    val host = browserUrlBarTexts(pkg, eventText)
-      .mapNotNull { text -> AdultFilter.navigatedHost(text) }
-      .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
-      ?: return
-    // The browser package rides along so the block can name the browser it escaped from.
-    HabitGuard.onBlockedHost(this, host, pkg)
-  }
-
-  /**
-   * One adult-URL / private-mode pass over every visible browser.
-   *
-   * Stay Focused's `Lnf` loop runs this every 300 ms with no throttle of its own, and this
-   * is the same idea: the toolbar is read from the live windows, so a browser that stops
-   * emitting accessibility events — a quiet renderer, a restored tab, a screen-recorder
-   * overlay holding the focus — still cannot keep an adult page loaded. One node walk, no
-   * frame.
+   * The 300 ms loop already runs this on its own thread; this is only the independent
+   * once-a-second safety net, and it is the exact same `Lnf` pass (no separate scanning
+   * path, no latch).
    */
   fun pollBrowserGuard() {
     try {
-      browserGuardPass()
+      StayFocusedBrowserEngine.tick()
     } catch (error: Throwable) {
       Log.w(TAG, "Browser URL poll failed: ${error.message}")
     }
-  }
-
-  /** The body of the 300 ms loop and of the 1 s foreground tick. */
-  private fun browserGuardPass() {
-    if (!HabitStore.state(this).protectionEnabled) return
-    val browsers = findVisibleBrowserPackages()
-    if (browsers.isEmpty()) return
-    val guardIncognito = incognitoGuardNeeded()
-    for (pkg in browsers) {
-      if (guardIncognito) {
-        if (pkg in ALWAYS_PRIVATE_BROWSERS) {
-          if (browserOnScreen(pkg)) blockPrivateTab()
-          continue
-        }
-        // A private tab is blocked even when its toolbar is empty: the native badges and
-        // the empty-tab sentences are enough, and this walk never reads page text.
-        if (scanPrivateModeWindows(pkg)) continue
-      }
-      val host = browserUrlBarTexts(pkg)
-        .mapNotNull { text -> AdultFilter.navigatedHost(text) }
-        .firstOrNull { candidate -> AdultFilter.isAdultHost(candidate) }
-        ?: continue
-      HabitGuard.onBlockedHost(this, host, pkg)
-    }
-  }
-
-  /**
-   * Every browser with a window on screen right now.
-   *
-   * [frontAppPackage] answers first and already skips transient overlays, so the screen
-   * recorder's floating timer, the shade or a keyboard can never hide the browser that owns
-   * the screen. The live window list is then walked for the rest: a browser window is never
-   * dropped just because an overlay window sits above it. A full-screen app of *another*
-   * package does hide the browser, so a covered browser is only scanned while it really is
-   * the app in front; split-screen and floating windows are read whenever they share the
-   * display.
-   */
-  private fun findVisibleBrowserPackages(): List<String> {
-    val found = LinkedHashSet<String>()
-    val front = frontAppPackage()
-    val frontIsBrowser = front != null && isBrowserPackage(front)
-    if (front != null && frontIsBrowser) found.add(front)
-    try {
-      currentWindowList()?.forEach { window ->
-        if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return@forEach
-        if (isTinyWindow(window)) return@forEach
-        val owner = packageOfWindow(window) ?: return@forEach
-        if (!isBrowserPackage(owner)) return@forEach
-        if (frontIsBrowser) {
-          found.add(owner)
-          return@forEach
-        }
-        val bounds = Rect()
-        window.getBoundsInScreen(bounds)
-        if (isPartialWindow(bounds)) found.add(owner)
-      }
-    } catch (error: Throwable) {
-      Log.w(TAG, "Browser window walk failed: ${error.message}")
-    }
-    return found.toList()
-  }
-
-  /** Starts the unconditional 300 ms guard loop; calling it twice is harmless. */
-  private fun startBrowserGuardLoop() {
-    if (browserGuardRunning) return
-    browserGuardRunning = true
-    browserGuardHandler.removeCallbacks(browserGuardTick)
-    browserGuardHandler.postDelayed(browserGuardTick, BROWSER_GUARD_INTERVAL_MS)
-  }
-
-  private fun stopBrowserGuardLoop() {
-    browserGuardRunning = false
-    browserGuardHandler.removeCallbacks(browserGuardTick)
   }
 
   /**
@@ -2509,7 +2277,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * A browser discovered through PackageManager gets the generic ids below, and
    * [urlBarTextsOf] still falls back to [genericUrlBarText] when none of them exist.
    */
-  private fun urlBarIds(pkg: String): List<String> = when (pkg) {
+  internal fun urlBarIds(pkg: String): List<String> = when (pkg) {
     "com.android.chrome" -> listOf(
       // The editable bar first, then the read-only origin: both are read, but the editable
       // one is the address the user is looking at.
@@ -2600,7 +2368,6 @@ class HabitAccessibilityService : AccessibilityService() {
      * Stay Focused's own loop interval (`Lnf.run`, `0x012c` = 300 ms). The browser guard
      * re-reads the visible browser's toolbar on this rhythm, independent of events.
      */
-    private const val BROWSER_GUARD_INTERVAL_MS = 300L
     /** Content changes closer together than this are coalesced into one trailing scan. */
     private const val CONTENT_SCAN_THROTTLE_MS = 250L
     /** Trailing-edge delay of that throttle: the burst's final event is never dropped. */

@@ -36,12 +36,6 @@ object HabitGuard {
    */
   private const val SAFE_REDIRECT_URL = "https://www.google.com"
   /**
-   * Minimum spacing between browser blocks. Stay Focused's loop looks every 300 ms, and one
-   * redirect every 400 ms already outruns the browser's own navigation; a longer window
-   * would swallow a real second block, so nothing is suppressed after 400 ms.
-   */
-  private const val BROWSER_BLOCK_GUARD_MS = 400L
-  /**
    * Retry delay for a block screen the window manager refused once.
    */
   private const val OVERLAY_RETRY_MS = 200L
@@ -55,7 +49,6 @@ object HabitGuard {
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
   @Volatile private var lastIncognitoAt = 0L
-  @Volatile private var lastBrowserBlockAt = 0L
 
   fun attach(service: HabitAccessibilityService) {
     this.service = service
@@ -71,26 +64,21 @@ object HabitGuard {
   }
 
   /**
-   * Entry point for the browser URL filter.
+   * Entry point for the browser URL filter — Stay Focused's `Lnf` block path.
    *
    * [host] is the address the browser actually navigated to, read from the URL bar. Page
    * text, window titles and search queries never reach this point, so looking an adult term
    * up on a search engine is allowed and only opening an adult domain blocks.
    *
-   * The only timing gate is a 400 ms in-flight guard, so the 300 ms scanner loop cannot
-   * stack two redirects inside one navigation. It is deliberately short: after 400 ms an
-   * adult host still in the toolbar blocks again, which is what keeps a tab the user
-   * switched back to from surviving. A 5 s attempt dedupe or an 800 ms window — the guards
-   * that used to exist — swallowed exactly those real blocks. Only the daily *counter* is
-   * deduped, so one visit adds one attempt.
+   * There is no in-flight guard, no settle window and no "already blocking" check: the DEX
+   * blocks on every matching pass, which is exactly why a tab switched back to is kicked out
+   * again. The safe redirect replaces the tab's address before this even returns, so the
+   * next 300 ms pass reads a safe URL instead of re-blocking the page it just closed. Only
+   * the daily *counter* is deduped, so one visit adds one attempt.
    */
   fun onBlockedHost(context: Context, host: String, browserPackage: String? = null) {
     if (!HabitStore.state(context).protectionEnabled) return
     if (!AdultFilter.isAdultHost(host)) return
-
-    val now = SystemClock.elapsedRealtime()
-    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) return
-    lastBrowserBlockAt = now
 
     val counted = HabitStore.registerAttempt(context, host)
     val total = counted ?: HabitStore.attemptsToday(context)

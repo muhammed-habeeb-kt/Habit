@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-12-13 (Part 43: 300 ms `Lnf` guard loop, screen-recorder overlays, adult brand stems)_
+_Last updated: 2026-12-13 (Part 44: the browser engine is Stay Focused's `i`/`u`/`H`/`Lnf` port)_
 
 ## Product
 
@@ -691,6 +691,25 @@ longer trusts `rootInActiveWindow` alone.
   (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
   not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
   again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
+- [x] Part 44 — The browser engine is now Stay Focused's own code, not a Habit scanner.
+  `StayFocusedBrowserEngine.kt` ports the DEX's three pieces 1:1 and deletes the last custom
+  browser machinery (`browserGuardPass`, `findVisibleBrowserPackages`, `startBrowserGuardLoop`,
+  `stopBrowserGuardLoop`, `scanPage`, the second URL worker and the 400 ms in-flight guard).
+  **(1) `i` + `u`** — `onAccessibilityEvent` copies a browser event into a bounded
+  `LinkedBlockingQueue` (`AccessibilityService.i`) and starts the one worker `Ll3`
+  (`habit-sf-url`), which takes it, reads `event.source` (`if (source == null) continue`),
+  walks it with the `AccessibilityService.c` finder and writes the bar text into the static
+  `H` (`urlText`); a WebView-sourced event falls back to the browser's own toolbar windows.
+  **(2) `Lnf`** — `habit-sf-loop` sleeps 300 ms forever, resolves the app in front (`Um4.d`:
+  `rootInActiveWindow`, then every window, skipping overlays and windows under 60 dp, with
+  `window.id -> package` cached), asks `C.containsKey` (the browser map) and normalises `H`
+  with `Um4.i` (`AdultFilter.navigatedHost`). A matching host blocks on the spot, then `H` is
+  replaced by the safe redirect — exactly `AppLaunchTrackerService.e` — so the next tick reads
+  a safe address instead of re-blocking the page it just closed. **No latch, no throttle, no
+  "already scanned" timestamp, no suppressor**: that state surviving a block is what made
+  blocking work once and then die. **(3) `G`** (`tabTitle`) is kept for the page label.
+  The private-tab guard, the AI cascade, the tamper shield and the daily counter are unchanged;
+  the 1 s ticker's `pollBrowserGuard` now only calls the same `Lnf` pass.
 - [x] Part 42 — The DEX's event gate, host extractor and browser block, ported exactly.
   (1) `onAccessibilityEvent` now applies Stay Focused's own gate: window-state and text
   changes are queued at once, while content changes are throttled to 250 ms with a 300 ms
@@ -995,6 +1014,13 @@ Part 41 changes Kotlin only (Back + Home instead of the redirect, no block suppr
 `habit-url-scan` worker with no throttle, the bottom-up SF URL search), so the development
 APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
 does not need to be toggled off and on.
+
+Part 44 changes Kotlin only (the new `StayFocusedBrowserEngine.kt` with the `i`/`u` worker, the
+static `H` URL state and the `Lnf` 300 ms thread, plus the removal of the custom scan path and
+the 400 ms block guard), so the development APK must be rebuilt. The manifest and the
+accessibility XML are unchanged, so the service does not need to be toggled off and on —
+but toggle Habit's accessibility service once after installing so the engine's threads start
+from a fresh connection.
 
 Part 43 changes Kotlin only (the 300 ms `Lnf` guard loop, the transient-overlay package set and
 latch rules, the screenshot-free incognito tick, the 400 ms block guard, the `google.com`
