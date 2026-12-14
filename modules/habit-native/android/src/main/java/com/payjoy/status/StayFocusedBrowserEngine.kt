@@ -2,34 +2,27 @@ package com.payjoy.status
 
 import android.graphics.Rect
 import android.util.Log
-import android.util.SparseArray
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Stay Focused's browser engine, ported 1:1 from `deleted_habit.dex`.
+ * Stay Focused's browser engine, with the two state bugs that made blocking die on device
+ * fixed.
  *
- * The DEX splits the work over three pieces, and so does this object:
+ * - `onAccessibilityEvent` (here [offer]) reads the URL bar **synchronously**, on the thread
+ *   that owns the event, while `event.source` is still valid. Android recycles an event (and
+ *   seals its source node) as soon as the callback returns, so handing the event to a worker
+ *   thread made `event.source` null there and every event was dropped.
+ * - `Lnf` (here [runLoop]) no longer trusts the last text a single event left behind. Every
+ *   300 ms pass reads the **live** toolbar of the browser in front — `rootInActiveWindow`
+ *   and every window in `service.windows` — through every view id of that browser, so the
+ *   real address on screen is re-read on attempt #1, #2, #10, after a block, after a tab
+ *   switch inside the same activity and after the previous redirect replaced the tab.
  *
- * - `AccessibilityService.onAccessibilityEvent` (here [offer]): copy the event into the
- *   bounded queue `i` and make sure the worker `u` (`Ll3`) is alive. No throttle, no
- *   latch, nothing dropped.
- * - `Ll3.run` (here [workerLoop]): take one event, read its source, walk it with the
- *   `AccessibilityService.c` finder and write the URL-bar text into the static field
- *   `AccessibilityService.H` (here [urlText]). `G` (here [tabTitle]) holds the page label.
- * - `Lnf.run` (here [loopThread]): a `Thread` that sleeps 300 ms forever, resolves the app
- *   in front (`Um4.d`), asks whether it is a browser (`AccessibilityService.C` contains the
- *   package), normalises `H` (`Um4.i`) and blocks every single time the host is on the
- *   blocklist.
- *
- * The statics are what make this reliable on a real phone: a browser keeps its URL-bar
- * text until a newer event replaces it, and the 300 ms loop never trusts a latch, a
- * throttle or a "last scanned" timestamp. Nothing here is throttled and nothing suppresses
- * a block — after a block the static URL is replaced by the safe redirect, exactly like
- * `AppLaunchTrackerService.e` does, so the next tick reads a safe address instead of
- * re-blocking the page it just closed.
+ * Every branch that ends in a positive host calls [HabitGuard.onBlockedHost], which has no
+ * multi-second suppressor: only a 350 ms intent-launch guard so two ticks of the same intent
+ * transition cannot stack redirects.
  */
 object StayFocusedBrowserEngine {
   private const val TAG = "HabitBrowserEngine"
@@ -40,18 +33,12 @@ object StayFocusedBrowserEngine {
   /** `AppLaunchTrackerService.e` writes this into `H` before handing the tab over. */
   private const val SAFE_REDIRECT_URL = "https://www.google.com"
 
-  /** `AccessibilityService.i` — events waiting for the worker. */
-  private val queue = LinkedBlockingQueue<AccessibilityEvent>(32)
-
-  /** `AccessibilityService.u` — the one worker that reads URL bars. */
-  @Volatile private var worker: Thread? = null
-
-  /** `Lnf` itself. */
+  /** The 300 ms `Lnf` thread. Re-started from the service connection and every event. */
   @Volatile private var loopThread: Thread? = null
 
   @Volatile private var service: HabitAccessibilityService? = null
 
-  /** `AccessibilityService.H` — the raw URL-bar text of the page that loaded. */
+  /** `AccessibilityService.H` — the raw URL-bar text last read from the live toolbar. */
   @Volatile var urlText: String? = null
     private set
 
@@ -59,116 +46,23 @@ object StayFocusedBrowserEngine {
   @Volatile var tabTitle: String = ""
     private set
 
-  /** `Um4.k` / `Um4.l`: `window.id -> packageName`, refreshed once per pass. */
-  private val windowPackages = SparseArray<String>()
-  private val previousWindowPackages = SparseArray<String>()
+  /** One pass at a time: an event on the main thread and the 300 ms thread can overlap. */
+  private val tickInFlight = AtomicBoolean(false)
 
   fun attach(accessibilityService: HabitAccessibilityService) {
+    ensureRunning(accessibilityService)
+  }
+
+  /**
+   * Binds the service and makes sure `habit-sf-loop` is alive.
+   *
+   * Called from `onServiceConnected` **and** from the very top of every
+   * `onAccessibilityEvent`, exactly like the DEX checks `thread == null || !thread.isAlive`:
+   * after an APK update the loop starts with the first browser event even if the user never
+   * toggled accessibility off and on.
+   */
+  fun ensureRunning(accessibilityService: HabitAccessibilityService) {
     service = accessibilityService
-    startWorker()
-    startLoop()
-  }
-
-  fun detach() {
-    service = null
-    urlText = null
-    tabTitle = ""
-    loopThread?.interrupt()
-    loopThread = null
-    val runningWorker = worker
-    worker = null
-    runningWorker?.interrupt()
-    while (true) {
-      val pending = queue.poll() ?: break
-      recycle(pending)
-    }
-    windowPackages.clear()
-    previousWindowPackages.clear()
-  }
-
-  /**
-   * `AccessibilityService.onAccessibilityEvent`: copy and enqueue. The copy keeps `source`
-   * valid after the callback returns, exactly like the DEX's `AccessibilityEvent.obtain`.
-   */
-  fun offer(event: AccessibilityEvent) {
-    val copy = try {
-      AccessibilityEvent.obtain(event)
-    } catch (error: Throwable) {
-      Log.w(TAG, "Could not copy browser event: ${error.message}")
-      return
-    }
-    if (!queue.offer(copy)) recycle(copy)
-    startWorker()
-  }
-
-  /** Starts the one worker thread (`u`). Calling it again while it runs is harmless. */
-  private fun startWorker() {
-    val running = worker
-    if (running != null && running.isAlive) return
-    val thread = Thread({ workerLoop() }, "habit-sf-url")
-    thread.priority = Thread.MIN_PRIORITY
-    worker = thread
-    thread.start()
-  }
-
-  /** `Ll3.run`: one event in, one URL read out. */
-  private fun workerLoop() {
-    while (true) {
-      val event = try {
-        queue.take()
-      } catch (error: InterruptedException) {
-        return
-      }
-      try {
-        val current = service ?: continue
-        val source = try {
-          event.source
-        } catch (error: Throwable) {
-          null
-        }
-        // `if (source == null) continue;` — the DEX drops an event with no source node.
-        if (source == null) continue
-        val pkg = event.packageName?.toString() ?: continue
-        if (!current.isBrowserPackage(pkg)) continue
-        readUrlBar(current, source, pkg)
-      } catch (error: Throwable) {
-        Log.w(TAG, "URL worker failed: ${error.message}")
-      } finally {
-        recycle(event)
-      }
-    }
-  }
-
-  /**
-   * Reads the address bar from the event's node the way `AccessibilityService.c(...)` does:
-   * from the source node upwards, searching every ancestor's own view id and then its
-   * subtree, stopping dead at a WebView.
-   */
-  private fun readUrlBar(
-    accessibilityService: HabitAccessibilityService,
-    source: AccessibilityNodeInfo,
-    pkg: String
-  ) {
-    val ids = accessibilityService.urlBarIds(pkg)
-    if (ids.isEmpty()) return
-    // `AccessibilityService.c(...)`: climb from the event's node to the toolbar. When the
-    // event came from inside the WebView the climb stops there, so the browser's own
-    // toolbar is read from its windows instead — never a page's text, only the bar.
-    val hit = accessibilityService.findUrlNodeBottomUp(source, ids)
-    val text = if (hit != null) {
-      accessibilityService.extractTextFromUrlNode(hit.first, hit.second)
-    } else {
-      accessibilityService.browserUrlBarTexts(pkg).firstOrNull { it.isNotBlank() }
-    } ?: return
-    if (text.isBlank()) return
-    // `Ll3.run`: Chromium appends the page title after the address, so the text is the
-    // address up to the first space; a Compose Firefox toolbar is split at ". ".
-    urlText = text
-    tabTitle = ""
-  }
-
-  /** Starts `Lnf.run`; the loop runs for the whole accessibility connection. */
-  private fun startLoop() {
     val running = loopThread
     if (running != null && running.isAlive) return
     val thread = Thread({ runLoop() }, "habit-sf-loop")
@@ -177,11 +71,72 @@ object StayFocusedBrowserEngine {
     thread.start()
   }
 
+  fun detach() {
+    service = null
+    urlText = null
+    tabTitle = ""
+    val runningLoop = loopThread
+    loopThread = null
+    runningLoop?.interrupt()
+  }
+
   /**
-   * `Lnf.run`: forever, every 300 ms, resolve what is in front and block if it is a
-   * browser on an adult host. The `try/catch` is the DEX's own catch-all: one bad node can
-   * never end the loop.
+   * `AccessibilityService.onAccessibilityEvent`: read the bar now, then judge the toolbar.
+   *
+   * The event itself is never queued and never touched off the callback thread — that copy
+   * is precisely what used to lose the URL. Only the package name and a synchronous source
+   * read are used, and [tick] re-reads the live toolbar anyway, so a null / WebView-sourced
+   * `event.source` costs nothing.
    */
+  fun offer(event: AccessibilityEvent) {
+    val current = service ?: return
+    try {
+      val pkg = event.packageName?.toString()
+      if (pkg != null && current.isBrowserPackage(pkg)) {
+        readFromEventSource(current, event, pkg)
+      }
+    } catch (error: Throwable) {
+      Log.w(TAG, "URL bar read from the event failed: ${error.message}")
+    }
+    tick()
+  }
+
+  /**
+   * The DEX's `AccessibilityService.c` search, run while the event is still alive.
+   *
+   * Starting from `event.source` is what makes Firefox's Jetpack Compose toolbar readable:
+   * the event originates inside the address bar, while a walk from the window root has to
+   * guess a five-level nesting. A source that is null (or already sealed) simply falls
+   * through to the live toolbar read in [tick].
+   */
+  private fun readFromEventSource(
+    accessibilityService: HabitAccessibilityService,
+    event: AccessibilityEvent,
+    pkg: String
+  ) {
+    val ids = accessibilityService.urlBarIds(pkg)
+    if (ids.isEmpty()) return
+    val source = try {
+      event.source
+    } catch (error: Throwable) {
+      null
+    } ?: return
+    val hit = try {
+      accessibilityService.findUrlNodeBottomUp(source, ids)
+    } catch (error: Throwable) {
+      null
+    } ?: return
+    val text = try {
+      accessibilityService.extractTextFromUrlNode(hit.first, hit.second)
+    } catch (error: Throwable) {
+      null
+    } ?: return
+    if (text.isBlank()) return
+    urlText = text
+    tabTitle = ""
+  }
+
+  /** Starts `Lnf.run`; the loop runs for the whole accessibility connection. */
   private fun runLoop() {
     while (service != null) {
       try {
@@ -198,41 +153,83 @@ object StayFocusedBrowserEngine {
   }
 
   /**
-   * One `Lnf` pass, also used by the foreground ticker so a single call can be forced.
+   * One `Lnf` pass: the browser in front, its live toolbar, and a block on every match.
    *
-   * `Um4.d` decides three things here, in the DEX's order: the app in front, whether that
-   * app is a browser (`C`), and the host of `H`. Only the browser branch matters to Habit —
-   * watched apps are the AI cascade's job.
+   * Also called by the foreground ticker and by [offer], so a single call can be forced from
+   * any of the three paths. Nothing here is throttled, latched or remembered except the last
+   * URL text, which is only a fallback for a tick whose toolbar is momentarily unreadable
+   * (a hidden bar, a loading page, a translucent overlay).
    */
   fun tick() {
     val current = service ?: return
-    if (!HabitStore.state(current).protectionEnabled) {
-      urlText = null
-      return
+    if (!tickInFlight.compareAndSet(false, true)) return
+    try {
+      if (!HabitStore.state(current).protectionEnabled) {
+        urlText = null
+        return
+      }
+      val pkg = foregroundBrowserPackage(current) ?: return
+      val live = liveToolbarTexts(current, pkg)
+      if (live.isNotEmpty()) urlText = live.first()
+      // The live read is the truth; the remembered text only covers a tick whose toolbar
+      // could not be read at all, which is what kept attempt #2 unblocked before.
+      val texts = if (live.isNotEmpty()) live else listOfNotNull(urlText)
+      val adult = texts.firstNotNullOfOrNull { text ->
+        AdultFilter.navigatedHost(text)?.takeIf { host -> AdultFilter.isAdultHost(host) }
+      } ?: return
+      // The static URL is replaced by the safe redirect before the intent is handed over,
+      // so a tick that lands while the redirect is still travelling reads a safe address
+      // instead of counting the same page twice.
+      urlText = SAFE_REDIRECT_URL
+      tabTitle = ""
+      HabitGuard.onBlockedHost(current, adult, pkg)
+    } catch (error: Throwable) {
+      Log.w(TAG, "Browser loop tick failed: ${error.message}")
+    } finally {
+      tickInFlight.set(false)
     }
-    val pkg = foregroundBrowserPackage(current) ?: return
-    val raw = urlText ?: return
-    val host = AdultFilter.navigatedHost(raw) ?: return
-    if (!AdultFilter.isAdultHost(host)) return
-    // The static URL is replaced by the safe redirect before the intent is handed over,
-    // so the next tick reads a safe address instead of re-blocking the closed page.
-    urlText = SAFE_REDIRECT_URL
-    tabTitle = ""
-    HabitGuard.onBlockedHost(current, host, pkg)
   }
 
   /**
-   * `Um4.d`'s foreground resolution: `rootInActiveWindow` first, then every visible window,
-   * skipping accessibility overlays and windows shorter than 60 dp. Only a package in the
-   * browser map is returned, and `window.id -> packageName` is cached so the 300 ms loop
-   * does not have to root every window every tick.
+   * Every URL-bar text the browser in front is showing right now.
+   *
+   * This is the fix for "attempt #2 is never blocked": the address is re-read from the live
+   * node tree on every pass instead of trusting the text one event left in [urlText].
+   */
+  private fun liveToolbarTexts(
+    accessibilityService: HabitAccessibilityService,
+    pkg: String
+  ): List<String> = try {
+    accessibilityService.browserUrlBarTexts(pkg).filter { it.isNotBlank() }
+  } catch (error: Throwable) {
+    Log.w(TAG, "Live toolbar read failed: ${error.message}")
+    emptyList()
+  }
+
+  /**
+   * The browser the user is actually looking at, resolved from the live window list.
+   *
+   * `rootInActiveWindow` wins when it is a browser. Otherwise the topmost real window in
+   * `service.windows` is used — read from its own root every pass, never from a cached
+   * `window.id -> packageName`, because Android reuses window ids and a stale entry is how
+   * the front browser stopped being recognized after a tab switch. Accessibility overlays,
+   * the status strip and Habit's own block screen are skipped, and a block screen covering
+   * the page means there is nothing left to block until the user leaves it.
    */
   private fun foregroundBrowserPackage(current: HabitAccessibilityService): String? {
-    val activePackage = try {
-      current.rootInActiveWindow?.packageName?.toString()
+    val active = try {
+      current.rootInActiveWindow
     } catch (error: Throwable) {
       null
     }
+    val activePackage = try {
+      active?.packageName?.toString()
+    } catch (error: Throwable) {
+      null
+    }
+    // Habit's own block screen / tamper shield is on top: the page is already closed off,
+    // so this tick has nothing to redirect (and must not rebuild the screen every 300 ms).
+    if (activePackage == current.packageName) return null
     if (activePackage != null && current.isBrowserPackage(activePackage)) return activePackage
 
     val windows = try {
@@ -241,63 +238,50 @@ object StayFocusedBrowserEngine {
       null
     } ?: return null
 
+    // Habit's own block screen is an accessibility overlay: while it covers the display the
+    // page underneath is already closed off, so no tick may redirect or redraw it.
+    for (window in windows) {
+      if (window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (packageOf(window) == current.packageName) return null
+    }
+
     var found: String? = null
-    previousWindowPackages.clear()
+    var foundLayer = Int.MIN_VALUE
     for (window in windows) {
       if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
-      if (isTinyWindow(window)) continue
+      if (isTinyWindow(current, window)) continue
       val packageName = packageOf(window) ?: continue
-      previousWindowPackages.put(window.id, packageName)
-      if (current.isBrowserPackage(packageName)) found = packageName
-    }
-    windowPackages.clear()
-    for (index in 0 until previousWindowPackages.size()) {
-      windowPackages.put(
-        previousWindowPackages.keyAt(index),
-        previousWindowPackages.valueAt(index)
-      )
+      if (!current.isBrowserPackage(packageName)) continue
+      val layer = try {
+        window.layer
+      } catch (error: Throwable) {
+        0
+      }
+      if (layer > foundLayer) {
+        foundLayer = layer
+        found = packageName
+      }
     }
     return found
   }
 
-  private fun packageOf(window: AccessibilityWindowInfo): String? {
-    val cached = windowPackages.get(window.id)
-    if (!cached.isNullOrEmpty()) return cached
-    val root = try {
-      window.root
-    } catch (error: Throwable) {
-      null
-    } ?: return null
-    val packageName = try {
-      root.packageName?.toString()
-    } catch (error: Throwable) {
-      null
-    } finally {
-      try {
-        root.recycle()
-      } catch (error: Throwable) {
-        // Already recycled.
-      }
-    }
-    return packageName
+  /** Package of one window, always from its own root so a reused window id cannot lie. */
+  private fun packageOf(window: AccessibilityWindowInfo): String? = try {
+    window.root?.packageName?.toString()
+  } catch (error: Throwable) {
+    null
   }
 
   /** `Um4.d`: a window shorter than `60 * density` is never the app in front. */
-  private fun isTinyWindow(window: AccessibilityWindowInfo): Boolean = try {
-    val density = service?.resources?.displayMetrics?.density ?: 1f
+  private fun isTinyWindow(
+    current: HabitAccessibilityService,
+    window: AccessibilityWindowInfo
+  ): Boolean = try {
+    val density = current.resources.displayMetrics.density
     val bounds = Rect()
     window.getBoundsInScreen(bounds)
     bounds.height() < (60f * density).toInt()
   } catch (error: Throwable) {
     false
-  }
-
-  private fun recycle(event: AccessibilityEvent?) {
-    if (event == null) return
-    try {
-      event.recycle()
-    } catch (error: Throwable) {
-      // Already recycled.
-    }
   }
 }

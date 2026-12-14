@@ -39,6 +39,12 @@ object HabitGuard {
    * Retry delay for a block screen the window manager refused once.
    */
   private const val OVERLAY_RETRY_MS = 200L
+  /**
+   * The only browser-block guard: two ticks of the same redirect (an event and the 300 ms
+   * pass, or a tick that lands while the intent is still travelling) launch one intent.
+   * Anything 0.4 s or more after the last block blocks again, every single time.
+   */
+  private const val BROWSER_BLOCK_GUARD_MS = 350L
   /** One incognito kick-out per 1.5 s: the browser's own events repeat many times. */
   private const val INCOGNITO_COOLDOWN_MS = 1_500L
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
@@ -49,6 +55,7 @@ object HabitGuard {
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
   @Volatile private var lastIncognitoAt = 0L
+  @Volatile private var lastBrowserBlockAt = 0L
 
   fun attach(service: HabitAccessibilityService) {
     this.service = service
@@ -70,15 +77,21 @@ object HabitGuard {
    * text, window titles and search queries never reach this point, so looking an adult term
    * up on a search engine is allowed and only opening an adult domain blocks.
    *
-   * There is no in-flight guard, no settle window and no "already blocking" check: the DEX
-   * blocks on every matching pass, which is exactly why a tab switched back to is kicked out
-   * again. The safe redirect replaces the tab's address before this even returns, so the
-   * next 300 ms pass reads a safe URL instead of re-blocking the page it just closed. Only
-   * the daily *counter* is deduped, so one visit adds one attempt.
+   * There is no 5-second (or any multi-second) suppressor and no "already blocking" check:
+   * the engine blocks on every matching pass, which is exactly why the 2nd, 3rd and 10th
+   * attempt — a new tab, a tab switched back to, a page reopened a second later — are kicked
+   * out again. The only guard is [BROWSER_BLOCK_GUARD_MS], so two ticks belonging to the
+   * same redirect cannot stack intents or redraw the screen twice. The daily *counter* is
+   * deduped separately, so one visit adds one attempt.
    */
   fun onBlockedHost(context: Context, host: String, browserPackage: String? = null) {
     if (!HabitStore.state(context).protectionEnabled) return
     if (!AdultFilter.isAdultHost(host)) return
+
+    // 350 ms intent-launch guard: never a reason to miss a later attempt.
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) return
+    lastBrowserBlockAt = now
 
     val counted = HabitStore.registerAttempt(context, host)
     val total = counted ?: HabitStore.attemptsToday(context)

@@ -164,6 +164,11 @@ class HabitAccessibilityService : AccessibilityService() {
       else -> return
     }
 
+    // Stay Focused's own check (`thread == null || !thread.isAlive`) runs on every event, so
+    // the 300 ms `Lnf` loop is alive immediately after an APK update instead of waiting for
+    // the user to toggle accessibility off and on.
+    StayFocusedBrowserEngine.ensureRunning(this)
+
     val pkg = safeEvent.packageName?.toString() ?: return
 
     // Remember (or forget) which browser is in front before anything else: a private
@@ -278,19 +283,18 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Queues one browser event for Stay Focused's worker (`Ll3`).
+   * Offers one browser event to Stay Focused's engine.
    *
-   * The engine copies it with `AccessibilityEvent.obtain(event)`, so its `source` stays
-   * valid after the callback returns (the platform recycles the original), and its own
-   * single worker reads every URL from then on. A full queue drops the copy instead of
-   * blocking the callback thread: the 300 ms loop and the next event are the safety net,
-   * never the queue.
+   * The engine reads the bar **inside this call**, on the main thread, while `event.source`
+   * is still valid: Android recycles the event and seals its source node as soon as the
+   * callback returns, which is why a background worker could never read it. The live
+   * toolbar read on every 300 ms pass is the second, independent path.
    */
   private fun enqueueUrlScan(event: AccessibilityEvent) {
     StayFocusedBrowserEngine.offer(event)
   }
 
-  /** Queues one event this class already owns a copy of. */
+  /** Same, for an event this class already owns a copy of. */
   private fun offerUrlScan(copy: AccessibilityEvent) {
     StayFocusedBrowserEngine.offer(copy)
     recycleEventQuietly(copy)
@@ -1589,27 +1593,16 @@ class HabitAccessibilityService : AccessibilityService() {
     return null
   }
 
-  /** The focused address field, or a node whose text / description is a real address. */
-  private fun isUsableUrlCandidate(node: AccessibilityNodeInfo, viewId: String): Boolean {
-    if (isEditableUrlBarId(viewId)) {
-      val focused = try {
-        node.isFocused
-      } catch (error: Throwable) {
-        false
-      }
-      if (focused) return true
-    }
-    return extractTextFromUrlNode(node, viewId) != null
-  }
-
   /**
-   * True for ids that wrap an editable address field. A private badge and Firefox's toolbar
-   * container are never typed into, so they are excluded from every focus check.
+   * A node that really yields URL text.
+   *
+   * `node.isFocused` is deliberately **not** consulted: Chromium keeps `:id/url_bar` focused
+   * after the user taps a suggestion or presses Enter, and skipping a focused bar is exactly
+   * what made Brave and Chrome load adult pages unblocked. A focused but empty bar is also
+   * not "usable" — that used to win the search and swallow the address the live read had.
    */
-  private fun isEditableUrlBarId(viewId: String): Boolean {
-    val lower = viewId.lowercase()
-    return NON_EDITABLE_URL_IDS.none { suffix -> lower.contains(suffix) }
-  }
+  private fun isUsableUrlCandidate(node: AccessibilityNodeInfo, viewId: String): Boolean =
+    extractTextFromUrlNode(node, viewId) != null
 
   /** `"example.com. Secure connection"` -> `"example.com"`; null when there is no address. */
   private fun composeUrlText(description: String?): String? {
@@ -2395,14 +2388,6 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val URL_BAR_ID_SUFFIX = ":id/url_bar"
     /** `"example.com. Secure connection"` is split on this separator. */
     private val COMPOSE_URL_SEPARATOR = Regex("\\. ")
-    /**
-     * Ids that are part of the address UI but are neither editable nor an address: a focus
-     * on them says nothing about the user typing an address.
-     */
-    private val NON_EDITABLE_URL_IDS = listOf(
-      "location_bar_incognito_badge",
-      "composable_toolbar"
-    )
     /**
      * Resource ids a browser discovered through PackageManager is probed for. Vendors rename
      * their own ids between releases, so the generic top-bar walk stays the final fallback.

@@ -1,6 +1,6 @@
 # Habit — project notes
 
-_Last updated: 2026-12-13 (Part 44: the browser engine is Stay Focused's `i`/`u`/`H`/`Lnf` port)_
+_Last updated: 2026-12-14 (Part 45: the browser engine reads the URL bar synchronously and live every 300 ms)_
 
 ## Product
 
@@ -691,6 +691,23 @@ longer trusts `rootInActiveWindow` alone.
   (`secureFrameIsBlack`, buffer closed and bitmap recycled in `finally`) is a private tab,
   not a normal page. `CONFIRM_FRAMES` is back to `1`, so the first positive AI frame blocks
   again, and Home's misleading “Watching 4 browsers” now reads “Every installed browser”.
+- [x] Part 45 — Blocking works on the 1st, 2nd and 10th attempt. `StayFocusedBrowserEngine`
+  lost the event queue and the `habit-sf-url` worker, because Android recycles an event and
+  seals its source node the moment `onAccessibilityEvent` returns: the worker saw
+  `event.source == null` for nearly every event, dropped it, and `H` was never updated. Now
+  (1) `offer()` reads the bar **synchronously on the callback thread**, inside
+  `onAccessibilityEvent`, while `event.source` is still valid; (2) every 300 ms
+  `habit-sf-loop` tick re-reads the **live** toolbar of the browser in front
+  (`rootInActiveWindow` plus every window in `service.windows`, every view id of that
+  browser) instead of trusting the last `H`, so a block no longer leaves `H` stuck on the
+  safe redirect; (3) `isUsableUrlCandidate` never consults `node.isFocused` — Chromium keeps
+  `:id/url_bar` focused after Enter, and a focused-but-empty bar can no longer win the
+  search either; (4) `ensureRunning()` is called from `onServiceConnected` **and** the top of
+  every `onAccessibilityEvent`, and the `window.id -> packageName` cache is gone (the front
+  window's package is read from its own root every pass), so an APK update needs no manual
+  service toggle and a reused window id cannot hide a browser. `HabitGuard.onBlockedHost`
+  keeps no multi-second suppressor: one 350 ms intent-launch guard, then any later attempt
+  blocks again. A tick while Habit's own block screen covers the display does nothing.
 - [x] Part 44 — The browser engine is now Stay Focused's own code, not a Habit scanner.
   `StayFocusedBrowserEngine.kt` ports the DEX's three pieces 1:1 and deletes the last custom
   browser machinery (`browserGuardPass`, `findVisibleBrowserPackages`, `startBrowserGuardLoop`,
@@ -1014,6 +1031,11 @@ Part 41 changes Kotlin only (Back + Home instead of the redirect, no block suppr
 `habit-url-scan` worker with no throttle, the bottom-up SF URL search), so the development
 APK must be rebuilt. The manifest and the accessibility XML are unchanged, so the service
 does not need to be toggled off and on.
+
+Part 45 changes Kotlin only (the synchronous event read, the live toolbar read on every
+300 ms tick, no `isFocused` URL-bar skip, `ensureRunning` on every event and the fresh
+window-package lookup), so the development APK must be rebuilt. The manifest and the
+accessibility XML are unchanged, so the service does not need to be toggled off and on.
 
 Part 44 changes Kotlin only (the new `StayFocusedBrowserEngine.kt` with the `i`/`u` worker, the
 static `H` URL state and the `Lnf` 300 ms thread, plus the removal of the custom scan path and
