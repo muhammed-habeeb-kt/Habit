@@ -1,9 +1,11 @@
 package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
+import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -109,7 +111,10 @@ object HabitGuard {
    * the extra Chromium honours for that replacement, so the blocked history entry is gone
    * too instead of sitting one Back away.
    */
-  private fun redirectBrowserTab(context: Context, browserPackage: String): Boolean {
+  private fun redirectBrowserTab(
+    currentService: HabitAccessibilityService,
+    browserPackage: String
+  ): Boolean {
     return try {
       val intent = Intent(Intent.ACTION_VIEW, Uri.parse(SAFE_REDIRECT_URL)).apply {
         setPackage(browserPackage)
@@ -117,7 +122,19 @@ object HabitGuard {
         putExtra("create_new_tab", false)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      context.startActivity(intent)
+      // Start directly from the bound AccessibilityService instance (never the application
+      // context): Android grants accessibility services the background activity start
+      // exemption, so the tab redirect also lands while Habit has no visible window.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val options = ActivityOptions.makeBasic()
+          .setPendingIntentBackgroundActivityStartMode(
+            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+          )
+          .toBundle()
+        currentService.startActivity(intent, options)
+      } else {
+        currentService.startActivity(intent)
+      }
       true
     } catch (error: Throwable) {
       Log.w(TAG, "Browser tab redirect failed for $browserPackage: ${error.message}")
@@ -354,7 +371,10 @@ object HabitGuard {
       AiVisualScanner.noteOverlayError("block screen skipped: accessibility service is not attached")
       return
     }
-    mainHandler.post {
+    // WindowManager.addView and startActivity must run on the main thread, whether the
+    // block came from the accessibility callback (main) or a background thread. Inline when
+    // already on main, so the block screen and redirect happen in the same frame.
+    runOnMain {
       val browserBlock = source.kind == BlockSource.KIND_BROWSER
       // A freeform window or a PiP player survives Back and Home: the window itself has to
       // be dismissed before the block screen covers the display.

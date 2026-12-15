@@ -108,6 +108,44 @@ class HabitAccessibilityService : AccessibilityService() {
   private var proofAttempts = 0
   /** Outlives [stopPrivateProbes], so the connect-time proof is never cancelled. */
   private val capabilityHandler = Handler(Looper.getMainLooper())
+  /**
+   * Main-looper 300 ms browser loop. The background `habit-sf-loop` thread is kept as a
+   * second path, but HyperOS freezes plain background threads while Habit has no visible
+   * window; the bound accessibility service's main Looper keeps ticking at full priority.
+   */
+  private val browserGuardHandler = Handler(Looper.getMainLooper())
+  private var lastMainBrowserTickAt = 0L
+  private val mainBrowserTick = object : Runnable {
+    override fun run() {
+      try {
+        StayFocusedBrowserEngine.tick()
+      } catch (error: Throwable) {
+        Log.w(TAG, "Main browser tick failed: ${error.message}")
+      } finally {
+        lastMainBrowserTickAt = SystemClock.elapsedRealtime()
+        browserGuardHandler.removeCallbacks(this)
+        browserGuardHandler.postDelayed(this, BROWSER_GUARD_INTERVAL_MS)
+      }
+    }
+  }
+
+  /** Starts (or restarts) the main-looper 300 ms browser guard. */
+  private fun armMainBrowserLoop() {
+    browserGuardHandler.removeCallbacks(mainBrowserTick)
+    browserGuardHandler.postDelayed(mainBrowserTick, BROWSER_GUARD_INTERVAL_MS)
+  }
+
+  /** Re-arms the main loop immediately when an event arrives more than 300 ms after its last tick. */
+  private fun scheduleMainBrowserTickIfDue() {
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastMainBrowserTickAt < BROWSER_GUARD_INTERVAL_MS) return
+    browserGuardHandler.removeCallbacks(mainBrowserTick)
+    browserGuardHandler.post(mainBrowserTick)
+  }
+
+  private fun stopMainBrowserLoop() {
+    browserGuardHandler.removeCallbacks(mainBrowserTick)
+  }
 
   override fun onServiceConnected() {
     super.onServiceConnected()
@@ -118,11 +156,13 @@ class HabitAccessibilityService : AccessibilityService() {
       // UI is never opened.
       HabitStore.clearAiDebugSessionDir(this)
       HabitGuard.attach(this)
-      // Stay Focused's browser engine owns URL detection from here: an event worker that
-      // keeps the last URL-bar text, plus its own 300 ms loop that never stops.
+      // Stay Focused's browser engine owns URL detection from here: synchronous event reads,
+      // the 300 ms background loop, and the main-looper 300 ms loop started below.
       StayFocusedBrowserEngine.attach(this)
+      armMainBrowserLoop()
       // Starts the keep-alive only when protection (or an unlock timer) needs it.
       HabitUnlock.resumeAfterBoot(this)
+      if (HabitStore.state(this).protectionEnabled) HabitForegroundService.start(this)
       // If Habit was enabled while a watched app was already open, no window change
       // will arrive, so arm the cascade from the current window once.
       rootInActiveWindow?.packageName?.toString()?.let {
@@ -174,6 +214,13 @@ class HabitAccessibilityService : AccessibilityService() {
     // Remember (or forget) which browser is in front before anything else: a private
     // window can hide its accessibility root, and the watchdog still has to probe it.
     noteBrowserFront(pkg)
+
+    // Read the URL bar and judge the browser right here, synchronously, while
+    // `event.source` is still alive and the accessibility binder callback has full CPU
+    // priority. No background thread or queued event is needed when Habit is in the
+    // background on HyperOS.
+    StayFocusedBrowserEngine.offer(safeEvent, pkg)
+    scheduleMainBrowserTickIfDue()
 
     // Any app that is not a browser is a safe place to prove the screenshot capability: a
     // browser may already be a private (secure) window, which can never prove anything.
@@ -227,17 +274,8 @@ class HabitAccessibilityService : AccessibilityService() {
 
     if (pkg == packageName) return
     if (!isBrowserPackage(pkg)) return
-
-    // Stay Focused's event gate (`AccessibilityService->onAccessibilityEvent` in
-    // 11classess.dex): a window-state change or a text change is queued at once, while the
-    // constant stream of content changes is throttled to 250 ms and followed by a 300 ms
-    // trailing-edge debounce, so the last event of a burst — the one that carries the new
-    // URL after Enter or a tab switch — is always scanned instead of being dropped.
-    if (safeEvent.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-      scheduleContentScan(safeEvent)
-    } else {
-      enqueueUrlScan(safeEvent)
-    }
+    // The synchronous `StayFocusedBrowserEngine.offer` above already read this event's
+    // source and re-read the live toolbar, so there is no delayed scan to queue here.
   }
 
   /**
@@ -1198,23 +1236,18 @@ class HabitAccessibilityService : AccessibilityService() {
 
   /** Package of one window, from the two-scan cache when it is already known. */
   private fun packageOfWindow(window: AccessibilityWindowInfo): String? {
-    val id = try {
-      window.id
-    } catch (error: Throwable) {
-      -1
-    }
-    if (id >= 0) {
-      currWindowPackages.get(id)?.let { return it }
-      prevWindowPackages.get(id)?.let { cached ->
-        currWindowPackages.put(id, cached)
-        return cached
-      }
-    }
+    // Always read the root fresh: a browser window's toolbar must be live on every pass,
+    // and a cached window id can be reused by the system for a different window.
     val pkg = try {
       window.root?.packageName?.toString()
     } catch (error: Throwable) {
       null
     } ?: return null
+    val id = try {
+      window.id
+    } catch (error: Throwable) {
+      -1
+    }
     if (id >= 0) currWindowPackages.put(id, pkg)
     return pkg
   }
@@ -1421,7 +1454,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * True for the notification shade, the volume panel, every soft keyboard and Habit's own
    * windows. These must never replace the latched foreground app.
    */
-  private fun isTransientOverlay(pkg: String): Boolean =
+  internal fun isTransientOverlay(pkg: String): Boolean =
     pkg == packageName ||
       pkg == SYSTEM_UI_PACKAGE ||
       // A Settings package is never an overlay, even when it ships in the set above:
@@ -2218,6 +2251,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     stopTamperWatch()
     stopPrivateProbes()
+    stopMainBrowserLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.stop()
@@ -2228,6 +2262,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onDestroy() {
     stopTamperWatch()
     stopPrivateProbes()
+    stopMainBrowserLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
     AiVisualScanner.release()
@@ -2362,6 +2397,8 @@ class HabitAccessibilityService : AccessibilityService() {
      * re-reads the visible browser's toolbar on this rhythm, independent of events.
      */
     /** Content changes closer together than this are coalesced into one trailing scan. */
+    /** Main-looper cadence of the browser guard, identical to Stay Focused's `Lnf` 300 ms. */
+    private const val BROWSER_GUARD_INTERVAL_MS = 300L
     private const val CONTENT_SCAN_THROTTLE_MS = 250L
     /** Trailing-edge delay of that throttle: the burst's final event is never dropped. */
     private const val CONTENT_SCAN_DEBOUNCE_MS = 300L

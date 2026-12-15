@@ -88,16 +88,19 @@ object StayFocusedBrowserEngine {
    * read are used, and [tick] re-reads the live toolbar anyway, so a null / WebView-sourced
    * `event.source` costs nothing.
    */
-  fun offer(event: AccessibilityEvent) {
+  fun offer(event: AccessibilityEvent, eventPackage: String? = null) {
     val current = service ?: return
     try {
-      val pkg = event.packageName?.toString()
+      val pkg = eventPackage ?: event.packageName?.toString()
       if (pkg != null && current.isBrowserPackage(pkg)) {
         readFromEventSource(current, event, pkg)
       }
     } catch (error: Throwable) {
       Log.w(TAG, "URL bar read from the event failed: ${error.message}")
     }
+    // Judged right here on the callback thread, while the event is still alive and the
+    // accessibility binder gives this process full priority even when Habit has no visible
+    // window on HyperOS.
     tick()
   }
 
@@ -168,6 +171,9 @@ object StayFocusedBrowserEngine {
         urlText = null
         return
       }
+      // HyperOS can freeze plain background threads when Habit has no visible window, so
+      // keep the foreground service (and its 1 s ticker) alive whenever protection is on.
+      if (!HabitForegroundService.isRunning) HabitForegroundService.start(current)
       val pkg = foregroundBrowserPackage(current) ?: return
       val live = liveToolbarTexts(current, pkg)
       if (live.isNotEmpty()) urlText = live.first()
@@ -217,6 +223,19 @@ object StayFocusedBrowserEngine {
    * the page means there is nothing left to block until the user leaves it.
    */
   private fun foregroundBrowserPackage(current: HabitAccessibilityService): String? {
+    val windows = try {
+      current.windows
+    } catch (error: Throwable) {
+      null
+    }
+
+    // Habit's own block screen is an accessibility overlay: while it covers the display the
+    // page underneath is already closed off, so no tick may redirect or redraw it.
+    for (window in windows.orEmpty()) {
+      if (window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (packageOf(window) == current.packageName) return null
+    }
+
     val active = try {
       current.rootInActiveWindow
     } catch (error: Throwable) {
@@ -227,30 +246,35 @@ object StayFocusedBrowserEngine {
     } catch (error: Throwable) {
       null
     }
-    // Habit's own block screen / tamper shield is on top: the page is already closed off,
-    // so this tick has nothing to redirect (and must not rebuild the screen every 300 ms).
-    if (activePackage == current.packageName) return null
-    if (activePackage != null && current.isBrowserPackage(activePackage)) return activePackage
-
-    val windows = try {
-      current.windows
-    } catch (error: Throwable) {
-      null
-    } ?: return null
-
-    // Habit's own block screen is an accessibility overlay: while it covers the display the
-    // page underneath is already closed off, so no tick may redirect or redraw it.
-    for (window in windows) {
-      if (window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
-      if (packageOf(window) == current.packageName) return null
+    // Only a real browser root wins here. Habit's own app window (for example Habit open in
+    // a Xiaomi floating window over the browser), a keyboard or a system overlay is skipped
+    // and the browser window underneath is resolved from `service.windows` instead.
+    if (
+      activePackage != null &&
+      activePackage != current.packageName &&
+      !current.isTransientOverlay(activePackage) &&
+      current.isBrowserPackage(activePackage)
+    ) {
+      return activePackage
     }
 
+    if (windows == null) return null
+
+    // Every visible window is judged the same way, full-screen, split-screen or floating:
+    // there is deliberately no multi-window geometry gate here (the old `Um4.d` only
+    // recognised a browser when a floating/split window was present, which is why blocking
+    // worked in Habit's floating window and died in normal full-screen browsing).
     var found: String? = null
     var foundLayer = Int.MIN_VALUE
     for (window in windows) {
-      if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      val type = window.type
+      if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+      if (type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER) continue
       if (isTinyWindow(current, window)) continue
       val packageName = packageOf(window) ?: continue
+      if (packageName == current.packageName) continue
+      if (current.isTransientOverlay(packageName)) continue
       if (!current.isBrowserPackage(packageName)) continue
       val layer = try {
         window.layer
@@ -265,7 +289,11 @@ object StayFocusedBrowserEngine {
     return found
   }
 
-  /** Package of one window, always from its own root so a reused window id cannot lie. */
+  /**
+   * Package of one window, always from a freshly fetched root. There is no `window.id` cache
+   * here on purpose: a reused / stale id could hide a browser, and a browser window's root
+   * must be read live on every pass.
+   */
   private fun packageOf(window: AccessibilityWindowInfo): String? = try {
     window.root?.packageName?.toString()
   } catch (error: Throwable) {
