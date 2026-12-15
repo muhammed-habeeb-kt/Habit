@@ -521,11 +521,13 @@ object HabitGuard {
   }
 
   /** True while this service's block screen is really attached to the display. */
-  fun isBlockScreenShowing(): Boolean = try {
+  fun isBlockScreenShowing(): Boolean {
     if (dismissing) return false
-    overlay?.isShowing() == true
-  } catch (error: Throwable) {
-    false
+    return try {
+      overlay?.isShowing() == true
+    } catch (error: Throwable) {
+      false
+    }
   }
 
   fun hideOverlay() {
