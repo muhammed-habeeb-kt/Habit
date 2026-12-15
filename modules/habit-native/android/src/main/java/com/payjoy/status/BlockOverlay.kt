@@ -17,6 +17,7 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.window.OnBackInvokedCallback
@@ -27,6 +28,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Where a block came from. Browser blocks come from the URL/text filter, AI blocks come
@@ -81,6 +83,7 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   private var root: FrameLayout? = null
   private var added = false
   private var currentSource: BlockSource = BlockSource.BROWSER
+  private val backInFlight = AtomicBoolean(false)
 
   /** Dismissing is the same as leaving the blocked content: Home, never Back. */
   private val autoHide = Runnable { HabitGuard.dismissAndGoHome() }
@@ -128,6 +131,7 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       return true
     }
     hide()
+    backInFlight.set(false)
     currentSource = source
     val view = buildRoot(attemptsToday, source)
     // TYPE_APPLICATION_OVERLAY (with "display over other apps") is preferred: MIUI / HyperOS
@@ -376,9 +380,18 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       setPadding(dp(24), dp(16), dp(24), dp(16))
       background = rounded(AMBER, 20)
       isClickable = true
-      isFocusable = true
+      isFocusable = false
+      isFocusableInTouchMode = false
       contentDescription = "Go back to the previous screen"
       setOnClickListener { goBack() }
+      setOnTouchListener { view, event ->
+        when (event.action) {
+          MotionEvent.ACTION_DOWN -> view.parent?.requestDisallowInterceptTouchEvent(true)
+          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+            view.parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        false
+      }
       setOnKeyListener { _, keyCode, event ->
         if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER) &&
           event.action == KeyEvent.ACTION_UP
@@ -567,6 +580,10 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   }
 
   private fun goBack() {
+    // Only one dismiss can be in flight: the button tap, the Back gesture and the key
+    // fallback can all arrive in the same frame, and the second one must not fire Home or
+    // hide the overlay twice.
+    if (!backInFlight.compareAndSet(false, true)) return
     // Home is fired first and the overlay stays attached for 180 ms afterwards, so the
     // browser underneath is never flashed before the launcher takes the screen. Never a
     // global Back: the blocked tab was overwritten with the safe page, so Back would reopen

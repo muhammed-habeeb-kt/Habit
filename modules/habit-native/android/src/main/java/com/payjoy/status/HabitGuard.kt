@@ -50,6 +50,8 @@ object HabitGuard {
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
   /** Time the overlay stays attached after Home fires, so the browser never flashes. */
   private const val DISMISS_HIDE_DELAY_MS = 180L
+  /** Closing animations after leaving the block screen must not reopen it. */
+  private const val POST_DISMISS_GRACE_MS = 1_000L
 
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -59,9 +61,7 @@ object HabitGuard {
   @Volatile private var lastIncognitoAt = 0L
   @Volatile private var lastBrowserBlockAt = 0L
   @Volatile private var dismissing = false
-
-  /** Temporary live diagnostic read by StayFocusedBrowserEngine.diagLine. */
-  @Volatile var lastBlockDiag: String = "redir=false show=false guard=false"
+  @Volatile private var postDismissGraceUntil = 0L
 
   private val hideAfterDismiss = Runnable {
     hideOverlay()
@@ -99,12 +99,12 @@ object HabitGuard {
     if (!HabitStore.state(context).protectionEnabled) return
     if (!AdultFilter.isAdultHost(host)) return
 
-    // 350 ms intent-launch guard: never a reason to miss a later attempt.
+    // 1000 ms post-dismiss grace: browser closing animations must not reopen the screen.
     val now = SystemClock.elapsedRealtime()
-    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) {
-      lastBlockDiag = "redir=false show=false guard=true"
-      return
-    }
+    if (now < postDismissGraceUntil) return
+
+    // 350 ms intent-launch guard: never a reason to miss a later attempt.
+    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) return
     lastBrowserBlockAt = now
 
     val counted = HabitStore.registerAttempt(context, host)
@@ -407,7 +407,6 @@ object HabitGuard {
       }
 
       val shown = showOverlay(currentService, attemptsToday, source)
-      lastBlockDiag = "redir=$redirected show=$shown guard=false"
 
       if (!shown) {
         // Refused window: try once more, and escape again if that fails too.
@@ -502,6 +501,8 @@ object HabitGuard {
   fun dismissAndGoHome() {
     val currentService = service ?: return
     dismissing = true
+    postDismissGraceUntil = SystemClock.elapsedRealtime() + POST_DISMISS_GRACE_MS
+    StayFocusedBrowserEngine.urlText = SAFE_REDIRECT_URL
     try {
       overlay?.cancelAutoHide()
     } catch (error: Throwable) {
