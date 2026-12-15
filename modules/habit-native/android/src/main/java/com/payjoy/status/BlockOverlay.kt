@@ -19,6 +19,8 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -559,11 +561,16 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     return value * service.resources.displayMetrics.density
   }
 
+  /** Stops the auto-dismiss timer without removing the window (used while leaving). */
+  fun cancelAutoHide() {
+    handler.removeCallbacks(autoHide)
+  }
+
   private fun goBack() {
-    // Dismiss first, then land on Home. Never a global Back: in a browser the blocked tab
-    // was overwritten with the safe page, so Back would reopen the adult page from that
-    // tab's history, and Home is where the user asked to be left.
-    hide()
+    // Home is fired first and the overlay stays attached for 180 ms afterwards, so the
+    // browser underneath is never flashed before the launcher takes the screen. Never a
+    // global Back: the blocked tab was overwritten with the safe page, so Back would reopen
+    // the adult page from that tab's history, and Home is where the user asked to be left.
     try {
       HabitGuard.dismissAndGoHome()
     } catch (error: Throwable) {
@@ -573,6 +580,42 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
 
   /** Swallows the system back gesture while the block screen is visible. */
   private inner class OverlayRoot(context: Context) : FrameLayout(context) {
+    private val backCallback: OnBackInvokedCallback? =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        OnBackInvokedCallback {
+          if (!currentSource.isTamper) goBack()
+        }
+      } else {
+        null
+      }
+
+    override fun onAttachedToWindow() {
+      super.onAttachedToWindow()
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val callback = backCallback
+        if (callback != null) {
+          findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
+            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            callback
+          )
+        }
+      }
+    }
+
+    override fun onDetachedFromWindow() {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        try {
+          val callback = backCallback
+          if (callback != null) {
+            findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(callback)
+          }
+        } catch (error: Throwable) {
+          Log.w(TAG, "Back callback unregister failed: ${error.message}")
+        }
+      }
+      super.onDetachedFromWindow()
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
       if (event.keyCode == KeyEvent.KEYCODE_BACK) {
         // The tamper shield must outlive the escape pulses fired at it: a swallowed Back

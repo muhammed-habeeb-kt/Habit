@@ -48,6 +48,8 @@ object HabitGuard {
   /** One incognito kick-out per 1.5 s: the browser's own events repeat many times. */
   private const val INCOGNITO_COOLDOWN_MS = 1_500L
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
+  /** Time the overlay stays attached after Home fires, so the browser never flashes. */
+  private const val DISMISS_HIDE_DELAY_MS = 180L
 
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -56,6 +58,15 @@ object HabitGuard {
   @Volatile private var lastTamperAt = 0L
   @Volatile private var lastIncognitoAt = 0L
   @Volatile private var lastBrowserBlockAt = 0L
+  @Volatile private var dismissing = false
+
+  /** Temporary live diagnostic read by StayFocusedBrowserEngine.diagLine. */
+  @Volatile var lastBlockDiag: String = "redir=false show=false guard=false"
+
+  private val hideAfterDismiss = Runnable {
+    hideOverlay()
+    dismissing = false
+  }
 
   fun attach(service: HabitAccessibilityService) {
     this.service = service
@@ -90,7 +101,10 @@ object HabitGuard {
 
     // 350 ms intent-launch guard: never a reason to miss a later attempt.
     val now = SystemClock.elapsedRealtime()
-    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) return
+    if (now - lastBrowserBlockAt < BROWSER_BLOCK_GUARD_MS) {
+      lastBlockDiag = "redir=false show=false guard=true"
+      return
+    }
     lastBrowserBlockAt = now
 
     val counted = HabitStore.registerAttempt(context, host)
@@ -357,6 +371,8 @@ object HabitGuard {
   ) {
     // A covered screen must never be classified again; stop before the overlay is added.
     AiVisualScanner.onOverlayShown()
+    mainHandler.removeCallbacks(hideAfterDismiss)
+    dismissing = false
     val currentService = service ?: run {
       AiVisualScanner.noteOverlayError("block screen skipped: accessibility service is not attached")
       return
@@ -391,6 +407,7 @@ object HabitGuard {
       }
 
       val shown = showOverlay(currentService, attemptsToday, source)
+      lastBlockDiag = "redir=$redirected show=$shown guard=false"
 
       if (!shown) {
         // Refused window: try once more, and escape again if that fails too.
@@ -483,19 +500,29 @@ object HabitGuard {
    * Focused's Back + Home kick-out.
    */
   fun dismissAndGoHome() {
-    hideOverlay()
     val currentService = service ?: return
+    dismissing = true
+    try {
+      overlay?.cancelAutoHide()
+    } catch (error: Throwable) {
+      Log.w(TAG, "cancelAutoHide failed: ${error.message}")
+    }
     runOnMain {
+      // Home FIRST, while the opaque overlay still covers the browser, so the page can
+      // never flash underneath. The window is removed 180 ms later.
       try {
         currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
       } catch (error: Throwable) {
         Log.w(TAG, "Home action failed: ${error.message}")
       }
+      mainHandler.removeCallbacks(hideAfterDismiss)
+      mainHandler.postDelayed(hideAfterDismiss, DISMISS_HIDE_DELAY_MS)
     }
   }
 
   /** True while this service's block screen is really attached to the display. */
   fun isBlockScreenShowing(): Boolean = try {
+    if (dismissing) return false
     overlay?.isShowing() == true
   } catch (error: Throwable) {
     false

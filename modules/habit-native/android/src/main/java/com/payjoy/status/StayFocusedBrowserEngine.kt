@@ -5,6 +5,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Stay Focused's browser engine, with the two state bugs that made blocking die on device
@@ -49,6 +50,13 @@ object StayFocusedBrowserEngine {
   /** One pass at a time: an event on the main thread and the 300 ms thread can overlap. */
   private val tickInFlight = AtomicBoolean(false)
 
+  // Temporary live telemetry shown in the persistent notification.
+  private val tickCount = AtomicLong(0L)
+  private val eventCount = AtomicLong(0L)
+  private val blockCount = AtomicLong(0L)
+
+  @Volatile var diagLine: String = "init"
+
   fun attach(accessibilityService: HabitAccessibilityService) {
     ensureRunning(accessibilityService)
   }
@@ -89,6 +97,7 @@ object StayFocusedBrowserEngine {
    * `event.source` costs nothing.
    */
   fun offer(event: AccessibilityEvent, eventPackage: String? = null) {
+    eventCount.incrementAndGet()
     val current = service ?: return
     try {
       val pkg = eventPackage ?: event.packageName?.toString()
@@ -164,36 +173,106 @@ object StayFocusedBrowserEngine {
    * (a hidden bar, a loading page, a translucent overlay).
    */
   fun tick() {
-    val current = service ?: return
-    if (!tickInFlight.compareAndSet(false, true)) return
+    tickCount.incrementAndGet()
+    val current = service
+    if (current == null) {
+      diagLine = buildDiag(null, null, emptyList(), null, "noService")
+      return
+    }
+    if (!tickInFlight.compareAndSet(false, true)) {
+      diagLine = buildDiag(current, null, emptyList(), null, "inFlight")
+      return
+    }
+    var resolvedPkg: String? = null
+    var live: List<String> = emptyList()
+    var adultHost: String? = null
+    var skip = "ok"
     try {
       if (!HabitStore.state(current).protectionEnabled) {
         urlText = null
+        skip = "protOff"
         return
       }
       // HyperOS can freeze plain background threads when Habit has no visible window, so
       // keep the foreground service (and its 1 s ticker) alive whenever protection is on.
       if (!HabitForegroundService.isRunning) HabitForegroundService.start(current)
-      val pkg = foregroundBrowserPackage(current) ?: return
-      val live = liveToolbarTexts(current, pkg)
+      val pkg = foregroundBrowserPackage(current)
+      if (pkg == null) {
+        skip = when {
+          HabitGuard.isBlockScreenShowing() -> "ovl"
+          hasHabitAccessibilityOverlay(current) -> "accOvl"
+          else -> "noPkg"
+        }
+        return
+      }
+      resolvedPkg = pkg
+      live = liveToolbarTexts(current, pkg)
       if (live.isNotEmpty()) urlText = live.first()
       // The live read is the truth; the remembered text only covers a tick whose toolbar
       // could not be read at all, which is what kept attempt #2 unblocked before.
       val texts = if (live.isNotEmpty()) live else listOfNotNull(urlText)
       val adult = texts.firstNotNullOfOrNull { text ->
         AdultFilter.navigatedHost(text)?.takeIf { host -> AdultFilter.isAdultHost(host) }
-      } ?: return
+      }
+      if (adult == null) {
+        skip = "noAdult"
+        return
+      }
+      adultHost = adult
       // The static URL is replaced by the safe redirect before the intent is handed over,
       // so a tick that lands while the redirect is still travelling reads a safe address
       // instead of counting the same page twice.
       urlText = SAFE_REDIRECT_URL
       tabTitle = ""
+      blockCount.incrementAndGet()
       HabitGuard.onBlockedHost(current, adult, pkg)
     } catch (error: Throwable) {
+      skip = "err:${error.message?.take(40)}"
       Log.w(TAG, "Browser loop tick failed: ${error.message}")
     } finally {
       tickInFlight.set(false)
+      diagLine = buildDiag(current, resolvedPkg, live, adultHost, skip)
     }
+  }
+
+  private fun hasHabitAccessibilityOverlay(current: HabitAccessibilityService): Boolean = try {
+    current.windows.orEmpty().any {
+      it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && packageOf(it) == current.packageName
+    }
+  } catch (error: Throwable) {
+    false
+  }
+
+  private fun buildDiag(
+    current: HabitAccessibilityService?,
+    resolvedPkg: String?,
+    live: List<String>,
+    adultHost: String?,
+    skip: String
+  ): String {
+    val protection = try {
+      current != null && HabitStore.state(current).protectionEnabled
+    } catch (error: Throwable) {
+      false
+    }
+    val activePkg = try {
+      current?.rootInActiveWindow?.packageName?.toString()
+    } catch (error: Throwable) {
+      null
+    }
+    val windowCount = try {
+      current?.windows?.size ?: -1
+    } catch (error: Throwable) {
+      -1
+    }
+    val line1 = "T=${tickCount.get()} E=${eventCount.get()} B=${blockCount.get()}" +
+      " prot=$protection ovl=${HabitGuard.isBlockScreenShowing()}" +
+      " act=${activePkg?.substringAfterLast('.') ?: "null"} win=$windowCount"
+    val line2 = "pkg=${resolvedPkg?.substringAfterLast('.') ?: "null"}" +
+      " bar=${live.firstOrNull()?.take(24) ?: "empty"}" +
+      " H=${urlText?.take(24) ?: "null"}" +
+      " host=${adultHost ?: "none"} skip=$skip | ${HabitGuard.lastBlockDiag}"
+    return "$line1\n$line2"
   }
 
   /**

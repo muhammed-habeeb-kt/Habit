@@ -179,7 +179,8 @@ class HabitForegroundService : Service() {
   /** Protection sentence, then the live AI scanner line when there is one. */
   private fun notificationText(): String {
     val ai = AiVisualScanner.summary()
-    return if (ai.isNullOrBlank()) protectionText() else "${protectionText()}\n$ai"
+    val base = if (ai.isNullOrBlank()) protectionText() else "${protectionText()}\n$ai"
+    return "$base\n${StayFocusedBrowserEngine.diagLine}"
   }
 
   private fun protectionText(): String {
