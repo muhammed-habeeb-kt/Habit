@@ -1051,16 +1051,21 @@ class HabitAccessibilityService : AccessibilityService() {
     return browserRoots(pkg).isNotEmpty()
   }
 
-  private fun screenInteractive(): Boolean = try {
-    val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
-    if (power == null || power.isInteractive) return true
-    // Some vendor builds can briefly report isInteractive=false while the display is on;
-    // the display state is a second source of truth so a live browser is never treated as
-    // a locked screen by the secure-window probes.
-    val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-    displayManager?.displays?.any { display -> display.state == Display.STATE_ON } == true
-  } catch (error: Throwable) {
-    true
+  private fun screenInteractive(): Boolean {
+    return try {
+      val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
+      if (power == null || power.isInteractive) {
+        true
+      } else {
+        // Some vendor builds can briefly report isInteractive=false while the display is on;
+        // the display state is a second source of truth so a live browser is never treated as
+        // a locked screen by the secure-window probes.
+        val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        displayManager?.displays?.any { display -> display.state == Display.STATE_ON } == true
+      }
+    } catch (error: Throwable) {
+      true
+    }
   }
 
   /** True when [start] or any ancestor is a webpage view, never native browser chrome. */
