@@ -23,6 +23,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Where a block came from. Browser blocks come from the URL/text filter, AI blocks come
@@ -92,6 +94,29 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
    * detached view was updated. Block N is now drawn exactly like block 1.
    */
   fun show(attemptsToday: Int, source: BlockSource = BlockSource.BROWSER): Boolean {
+    // WindowManager.addView must always happen on the main looper. HabitGuard already calls
+    // this inline on the main thread; the off-main path is a synchronous safety net for any
+    // future caller from the browser loop thread.
+    if (Looper.myLooper() == Looper.getMainLooper()) return showOnMain(attemptsToday, source)
+    val latch = CountDownLatch(1)
+    var shown = false
+    handler.post {
+      try {
+        shown = showOnMain(attemptsToday, source)
+      } finally {
+        latch.countDown()
+      }
+    }
+    return try {
+      latch.await(1, TimeUnit.SECONDS)
+      shown
+    } catch (error: InterruptedException) {
+      Thread.currentThread().interrupt()
+      false
+    }
+  }
+
+  private fun showOnMain(attemptsToday: Int, source: BlockSource): Boolean {
     // Already on screen for this exact block: keep the window it has instead of tearing a
     // painted screen down and re-adding it (a browser can emit several matching events a
     // second). The attachment check is what makes this safe — a stale flag is never trusted.
@@ -103,11 +128,18 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     hide()
     currentSource = source
     val view = buildRoot(attemptsToday, source)
-    // Accessibility overlays need no extra permission on stock Android, but MIUI / HyperOS
-    // can reject the window. The application-overlay type (SYSTEM_ALERT_WINDOW) is the
-    // documented fallback once the user allows "display over other apps".
-    added = addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) ||
-      addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+    // TYPE_APPLICATION_OVERLAY (with "display over other apps") is preferred: MIUI / HyperOS
+    // is more reliable with it than with an accessibility overlay once MainActivity is in
+    // the background. TYPE_ACCESSIBILITY_OVERLAY remains the permission-free fallback.
+    val canUseAppOverlay =
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(service)
+    added = if (canUseAppOverlay) {
+      addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) ||
+        addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+    } else {
+      addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) ||
+        addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
+    }
     if (added) {
       root = view
       view.requestFocus()
@@ -152,6 +184,14 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
 
   /** Idempotent: whatever state the window is in afterwards, nothing is left attached. */
   fun hide() {
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      hideOnMain()
+    } else {
+      handler.post { hideOnMain() }
+    }
+  }
+
+  private fun hideOnMain() {
     handler.removeCallbacks(autoHide)
     val view = root
     if (view != null && added) {

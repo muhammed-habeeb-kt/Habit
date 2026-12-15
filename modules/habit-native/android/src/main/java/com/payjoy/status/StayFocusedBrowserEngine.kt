@@ -223,14 +223,20 @@ object StayFocusedBrowserEngine {
    * the page means there is nothing left to block until the user leaves it.
    */
   private fun foregroundBrowserPackage(current: HabitAccessibilityService): String? {
+    // Habit's own block screen covers the display: the page underneath is already closed
+    // off, so no tick may redirect or redraw it. Checking the real attached state also
+    // covers the preferred TYPE_APPLICATION_OVERLAY window, which AccessibilityWindowInfo
+    // does not report as TYPE_ACCESSIBILITY_OVERLAY.
+    if (HabitGuard.isBlockScreenShowing()) return null
+
     val windows = try {
       current.windows
     } catch (error: Throwable) {
       null
     }
 
-    // Habit's own block screen is an accessibility overlay: while it covers the display the
-    // page underneath is already closed off, so no tick may redirect or redraw it.
+    // Keep the accessibility-overlay check as a second guard for a block window whose
+    // attachment flag is momentarily not visible from a background thread.
     for (window in windows.orEmpty()) {
       if (window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
       if (packageOf(window) == current.packageName) return null

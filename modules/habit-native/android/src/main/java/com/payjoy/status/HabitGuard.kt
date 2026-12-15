@@ -1,11 +1,9 @@
 package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
-import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -124,17 +122,9 @@ object HabitGuard {
       }
       // Start directly from the bound AccessibilityService instance (never the application
       // context): Android grants accessibility services the background activity start
-      // exemption, so the tab redirect also lands while Habit has no visible window.
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        val options = ActivityOptions.makeBasic()
-          .setPendingIntentBackgroundActivityStartMode(
-            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-          )
-          .toBundle()
-        currentService.startActivity(intent, options)
-      } else {
-        currentService.startActivity(intent)
-      }
+      // exemption, so the tab redirect also lands while Habit has no visible window (past
+      // the 10-second APP_SWITCH_GRACE_PERIOD_MS window).
+      currentService.startActivity(intent)
       true
     } catch (error: Throwable) {
       Log.w(TAG, "Browser tab redirect failed for $browserPackage: ${error.message}")
@@ -504,8 +494,15 @@ object HabitGuard {
     }
   }
 
+  /** True while this service's block screen is really attached to the display. */
+  fun isBlockScreenShowing(): Boolean = try {
+    overlay?.isShowing() == true
+  } catch (error: Throwable) {
+    false
+  }
+
   fun hideOverlay() {
-    mainHandler.post {
+    runOnMain {
       try {
         overlay?.hide()
       } catch (error: Throwable) {

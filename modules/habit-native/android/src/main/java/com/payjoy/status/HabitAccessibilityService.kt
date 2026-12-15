@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -118,6 +119,7 @@ class HabitAccessibilityService : AccessibilityService() {
   private val mainBrowserTick = object : Runnable {
     override fun run() {
       try {
+        ensureForegroundService()
         StayFocusedBrowserEngine.tick()
       } catch (error: Throwable) {
         Log.w(TAG, "Main browser tick failed: ${error.message}")
@@ -147,6 +149,30 @@ class HabitAccessibilityService : AccessibilityService() {
     browserGuardHandler.removeCallbacks(mainBrowserTick)
   }
 
+  /**
+   * Keeps HabitForegroundService alive whenever protection or an unlock timer needs it.
+   *
+   * HyperOS (Millet app freezer) freezes a backgrounded process roughly 10 seconds after
+   * MainActivity leaves the foreground unless a foreground service is promoting it. Starting
+   * it from both the service connection and every accessibility event/tick means an APK
+   * update, a reboot or a missed initial start can never leave the guard without a
+   * foreground promotion in the background. `HabitForegroundService.start` itself is a cheap
+   * no-op when the service is already running, and `isRunning` is only true after
+   * startForeground succeeds.
+   */
+  private fun ensureForegroundService() {
+    if (HabitForegroundService.isRunning) return
+    try {
+      val state = HabitStore.state(this)
+      val unlock = HabitStore.unlockState(this)
+      if (state.protectionEnabled || unlock.cooldown != null || unlock.offWindow != null) {
+        HabitForegroundService.start(this)
+      }
+    } catch (error: Throwable) {
+      Log.w(TAG, "Could not ensure foreground service: ${error.message}")
+    }
+  }
+
   override fun onServiceConnected() {
     super.onServiceConnected()
     try {
@@ -162,7 +188,7 @@ class HabitAccessibilityService : AccessibilityService() {
       armMainBrowserLoop()
       // Starts the keep-alive only when protection (or an unlock timer) needs it.
       HabitUnlock.resumeAfterBoot(this)
-      if (HabitStore.state(this).protectionEnabled) HabitForegroundService.start(this)
+      ensureForegroundService()
       // If Habit was enabled while a watched app was already open, no window change
       // will arrive, so arm the cascade from the current window once.
       rootInActiveWindow?.packageName?.toString()?.let {
@@ -208,6 +234,7 @@ class HabitAccessibilityService : AccessibilityService() {
     // the 300 ms `Lnf` loop is alive immediately after an APK update instead of waiting for
     // the user to toggle accessibility off and on.
     StayFocusedBrowserEngine.ensureRunning(this)
+    ensureForegroundService()
 
     val pkg = safeEvent.packageName?.toString() ?: return
 
@@ -1026,7 +1053,12 @@ class HabitAccessibilityService : AccessibilityService() {
 
   private fun screenInteractive(): Boolean = try {
     val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
-    power?.isInteractive ?: true
+    if (power == null || power.isInteractive) return true
+    // Some vendor builds can briefly report isInteractive=false while the display is on;
+    // the display state is a second source of truth so a live browser is never treated as
+    // a locked screen by the secure-window probes.
+    val displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+    displayManager?.displays?.any { display -> display.state == Display.STATE_ON } == true
   } catch (error: Throwable) {
     true
   }

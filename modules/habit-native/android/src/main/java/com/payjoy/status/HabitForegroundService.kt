@@ -1,5 +1,6 @@
 package com.payjoy.status
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -29,6 +30,10 @@ class HabitForegroundService : Service() {
     override fun run() {
       try {
         HabitStore.init(this@HabitForegroundService)
+        // If startForeground failed on a previous attempt (for example because the
+        // notification channel or the process was still settling), keep retrying every
+        // second: without the foreground promotion HyperOS freezes the process after ~10 s.
+        if (!isRunning) startAsForeground()
         HabitUnlock.tick(this@HabitForegroundService)
         HabitWatchdog.check(this@HabitForegroundService)
         // The AI loop normally arms from an accessibility event; this is the independent
@@ -57,21 +62,56 @@ class HabitForegroundService : Service() {
 
   override fun onCreate() {
     super.onCreate()
-    isRunning = true
-    createChannel()
+    try {
+      createChannel()
+    } catch (error: Throwable) {
+      Log.w(TAG, "Notification channel creation failed: ${error.message}")
+    }
     handler.post(ticker)
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     try {
+      HabitStore.init(this)
       startAsForeground()
     } catch (error: Throwable) {
       Log.w(TAG, "startForeground failed: ${error.message}")
     }
+    // Stay Focused's AppLaunchTrackerService returns START_STICKY here; the persistent
+    // foreground service gives the process IMPORTANCE_FOREGROUND so HyperOS does not freeze
+    // it ~10 seconds after MainActivity goes to the background.
     return START_STICKY
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
+
+  /**
+   * Stay Focused's `AppLaunchTrackerService.onTaskRemoved`: if the user swipes Habit out of
+   * recents, schedule an AlarmManager restart one second later so the guard process (and the
+   * accessibility service) keeps running in the background.
+   */
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    super.onTaskRemoved(rootIntent)
+    try {
+      val restart = Intent(applicationContext, HabitForegroundService::class.java)
+      val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+      val pending = PendingIntent.getService(
+        applicationContext,
+        RESTART_REQUEST_CODE,
+        restart,
+        pendingFlags
+      )
+      val alarms = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+      alarms.set(
+        AlarmManager.ELAPSED_REALTIME,
+        SystemClock.elapsedRealtime() + RESTART_DELAY_MS,
+        pending
+      )
+    } catch (error: Throwable) {
+      Log.w(TAG, "Foreground service restart could not be scheduled: ${error.message}")
+    }
+  }
 
   override fun onDestroy() {
     handler.removeCallbacks(ticker)
@@ -80,19 +120,60 @@ class HabitForegroundService : Service() {
   }
 
   private fun startAsForeground() {
-    val notification = buildNotification()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      // Platform API (added in API 29): the typed overload from androidx.core was the only
-      // call that stopped resolving once ML Kit joined the module's classpath, so use the
-      // framework method directly. The API 34 guard keeps this safe on older devices.
-      startForeground(
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-      )
-    } else {
-      startForeground(NOTIFICATION_ID, notification)
+    val notification = try {
+      buildNotification()
+    } catch (error: Throwable) {
+      Log.w(TAG, "Could not build protection notification: ${error.message}")
+      buildFallbackNotification()
     }
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        // Platform API (added in API 29): the typed overload from androidx.core was the only
+        // call that stopped resolving once ML Kit joined the module's classpath, so use the
+        // framework method directly. The API 34 guard keeps this safe on older devices.
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+      isRunning = true
+    } catch (error: Throwable) {
+      Log.w(TAG, "startForeground failed: ${error.message}")
+      // A vendor build can still reject the typed overload; the two-argument call uses the
+      // manifest type and keeps the notification (and IMPORTANCE_FOREGROUND) alive.
+      try {
+        startForeground(NOTIFICATION_ID, notification)
+        isRunning = true
+      } catch (fallbackError: Throwable) {
+        Log.w(TAG, "Fallback startForeground failed: ${fallbackError.message}")
+      }
+    }
+  }
+
+  private fun buildFallbackNotification(): Notification {
+    val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+    val contentIntent = launchIntent?.let {
+      PendingIntent.getActivity(
+        this,
+        0,
+        it,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+    }
+    val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+      .setContentTitle("Habit protection")
+      .setContentText("Adult websites stay blocked while protection is on.")
+      .setSmallIcon(android.R.drawable.ic_lock_lock)
+      .setOngoing(true)
+      .setShowWhen(false)
+      .setOnlyAlertOnce(true)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
+      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+    if (contentIntent != null) builder.setContentIntent(contentIntent)
+    return builder.build()
   }
 
   /** Protection sentence, then the live AI scanner line when there is one. */
@@ -155,13 +236,15 @@ class HabitForegroundService : Service() {
       // Collapsed: the AI line is what the user is looking for. Expanded: both lines.
       .setContentText(ai ?: body)
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-      .setSmallIcon(applicationInfo.icon)
+      // A system silhouette icon is always a valid monochrome small icon; an adaptive
+      // launcher icon can make vendor builds drop the foreground notification (and with
+      // it the status-bar icon and IMPORTANCE_FOREGROUND promotion).
+      .setSmallIcon(android.R.drawable.ic_lock_lock)
       .setOngoing(true)
       .setShowWhen(false)
       .setOnlyAlertOnce(true)
       .setPriority(NotificationCompat.PRIORITY_LOW)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
-      .setVisibility(NotificationCompat.VISIBILITY_SECRET)
 
     if (contentIntent != null) builder.setContentIntent(contentIntent)
     return builder.build()
@@ -189,6 +272,8 @@ class HabitForegroundService : Service() {
     private const val CHANNEL_ID = "habit_protection"
     private const val NOTIFICATION_ID = 4211
     private const val TICK_INTERVAL_MS = 1000L
+    private const val RESTART_REQUEST_CODE = 1001
+    private const val RESTART_DELAY_MS = 1000L
 
     @Volatile var isRunning: Boolean = false
       private set
