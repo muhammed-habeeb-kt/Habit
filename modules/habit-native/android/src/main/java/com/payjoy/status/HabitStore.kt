@@ -1093,6 +1093,7 @@ object HabitStore {
 
   fun ensureFilter(context: Context) {
     AdultFilter.update(domains(context))
+    AdultFilter.loadAssetIndexAsync(context)
   }
 
   // endregion

@@ -1,9 +1,16 @@
 package com.payjoy.status
 
+import android.content.Context
+import android.util.Log
 import android.util.LruCache
+import java.io.BufferedInputStream
+import java.io.DataInputStream
 import java.net.URI
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Pattern
 
 /**
@@ -21,6 +28,14 @@ import java.util.regex.Pattern
  */
 object AdultFilter {
   @Volatile private var domains: Set<String> = emptySet()
+
+  private class AssetIndex(val hi: LongArray, val lo: LongArray)
+  @Volatile private var assetIndex: AssetIndex? = null
+  private val assetLoadStarted = AtomicBoolean(false)
+  private val sha256Local = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
+  private const val ASSET_NAME = "adult_domains.bin"
+  private const val ASSET_MAGIC = "HAD1"
 
   /**
    * Chromium prepends a Left-to-Right mark to URL bar text on RTL-capable builds. It is not
@@ -122,7 +137,84 @@ object AdultFilter {
     if (normalized.isEmpty()) return false
     if (hasAdultBrandLabel(normalized)) return true
     val set = domains
-    return set.isNotEmpty() && isBlockedHost(normalized, set)
+    return isBlockedHost(normalized, set)
+  }
+
+  /**
+   * Loads the compressed offline adult index once on a daemon thread. Any failure clears the
+   * in-progress flag so a later call can retry instead of leaving the index permanently absent.
+   */
+  fun loadAssetIndexAsync(context: Context) {
+    if (assetIndex != null) return
+    if (assetLoadStarted.compareAndSet(false, true)) {
+      val appContext = context.applicationContext
+      Thread({ loadAssetIndexSync(appContext) }, "habit-adult-index").apply {
+        isDaemon = true
+        start()
+      }
+    }
+  }
+
+  @Synchronized
+  private fun loadAssetIndexSync(context: Context) {
+    if (assetIndex != null) return
+    try {
+      context.assets.open(ASSET_NAME).use { stream ->
+        DataInputStream(BufferedInputStream(stream, 65536)).use { dis ->
+          val magic = ByteArray(4)
+          dis.readFully(magic)
+          if (String(magic, Charsets.US_ASCII) != ASSET_MAGIC) {
+            throw IllegalStateException("Bad adult index magic")
+          }
+          val count = dis.readInt()
+          if (count < 0) throw IllegalStateException("Bad adult index count: $count")
+          val hi = LongArray(count)
+          val lo = LongArray(count)
+          for (i in 0 until count) {
+            hi[i] = dis.readLong()
+            lo[i] = dis.readLong()
+          }
+          assetIndex = AssetIndex(hi, lo)
+          Log.i("AdultFilter", "Loaded $count offline adult domains")
+        }
+      }
+    } catch (error: Throwable) {
+      Log.w("AdultFilter", "Failed to load offline adult domains: ${error.message}")
+      assetLoadStarted.set(false)
+    }
+  }
+
+  fun loadedAssetCount(): Int = assetIndex?.hi?.size ?: 0
+
+  private fun binarySearch128(host: String): Boolean {
+    val index = assetIndex ?: return false
+    val digest = sha256Local.get()!!.digest(host.toByteArray(Charsets.UTF_8))
+    val bb = ByteBuffer.wrap(digest)
+    val targetHi = bb.long
+    val targetLo = bb.long
+    val hiArr = index.hi
+    val loArr = index.lo
+    var low = 0
+    var high = hiArr.size - 1
+    while (low <= high) {
+      val mid = (low + high) ushr 1
+      val midHi = hiArr[mid]
+      if (midHi < targetHi) {
+        low = mid + 1
+      } else if (midHi > targetHi) {
+        high = mid - 1
+      } else {
+        val midLo = loArr[mid]
+        if (midLo < targetLo) {
+          low = mid + 1
+        } else if (midLo > targetLo) {
+          high = mid - 1
+        } else {
+          return true
+        }
+      }
+    }
+    return false
   }
 
   /**
@@ -298,12 +390,13 @@ object AdultFilter {
   }
 
   private fun isBlockedHost(host: String, set: Set<String>): Boolean {
-    if (set.contains(host)) return true
+    if (set.contains(host) || binarySearch128(host)) return true
     var candidate = host
     var dot = candidate.indexOf('.')
     while (dot >= 0) {
       candidate = candidate.substring(dot + 1)
-      if (set.contains(candidate)) return true
+      if (!candidate.contains('.')) break
+      if (set.contains(candidate) || binarySearch128(candidate)) return true
       dot = candidate.indexOf('.')
     }
     return false
