@@ -52,6 +52,8 @@ object HabitGuard {
   private const val DISMISS_HIDE_DELAY_MS = 180L
   /** Closing animations after leaving the block screen must not reopen it. */
   private const val POST_DISMISS_GRACE_MS = 1_000L
+  /** Follow-up floating-window close checks after a Home transition starts. */
+  private val FLOATING_WINDOW_RECHECK_MS = longArrayOf(250L, 550L)
 
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -62,6 +64,8 @@ object HabitGuard {
   @Volatile private var lastBrowserBlockAt = 0L
   @Volatile private var dismissing = false
   @Volatile private var postDismissGraceUntil = 0L
+  /** Package of the app that was just blocked by the AI scanner, for window cleanup. */
+  @Volatile private var blockedPackageHint: String? = null
 
   private val hideAfterDismiss = Runnable {
     hideOverlay()
@@ -79,6 +83,22 @@ object HabitGuard {
     // destroyed accessibility connection can never be shown again.
     overlay = null
     service = null
+    blockedPackageHint = null
+  }
+
+  /**
+   * True while a block screen is up or its Home transition / post-dismiss grace is running.
+   * The AI router uses this so a leftover HyperOS floating mini-window of the blocked app
+   * can never re-arm the scanner on the Home screen.
+   */
+  fun isBlockFlowActive(): Boolean {
+    if (dismissing) return true
+    if (SystemClock.elapsedRealtime() < postDismissGraceUntil) return true
+    return try {
+      overlay?.isShowing() == true
+    } catch (error: Throwable) {
+      false
+    }
   }
 
   /**
@@ -373,6 +393,7 @@ object HabitGuard {
     AiVisualScanner.onOverlayShown()
     mainHandler.removeCallbacks(hideAfterDismiss)
     dismissing = false
+    blockedPackageHint = if (source.isAi) packageHint else null
     val currentService = service ?: run {
       AiVisualScanner.noteOverlayError("block screen skipped: accessibility service is not attached")
       return
@@ -382,9 +403,15 @@ object HabitGuard {
     // already on main, so the block screen and redirect happen in the same frame.
     runOnMain {
       val browserBlock = source.kind == BlockSource.KIND_BROWSER
-      // A freeform window or a PiP player survives Back and Home: the window itself has to
-      // be dismissed before the block screen covers the display.
-      if (multiWindow) currentService.dismissFloatingWindows()
+      // A freeform window, a PiP player or a HyperOS mini-window survives Back and Home:
+      // close it before the block screen covers the display, then keep checking after the
+      // Home transition animation in case HyperOS shrinks the app only while animating.
+      if (source.isAi) {
+        currentService.dismissFloatingWindows(packageHint)
+        scheduleFloatingWindowDismiss(currentService, packageHint)
+      } else if (multiWindow) {
+        currentService.dismissFloatingWindows()
+      }
 
       var redirected = false
       if (browserBlock) {
@@ -396,14 +423,9 @@ object HabitGuard {
         if (packageHint != null) redirected = redirectBrowserTab(currentService, packageHint)
         if (!redirected) Log.w(TAG, "Browser refused the safe redirect — page left behind")
       } else {
-        // Back, then Home, so a floating window or split half is gone before the block
-        // screen takes the display.
-        try {
-          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-        } catch (error: Throwable) {
-          Log.w(TAG, "Escape action failed: ${error.message}")
-        }
+        // Clean Home exit: launch the launcher directly instead of colliding BACK + HOME
+        // in one frame, which HyperOS's freeform manager can turn into a mini-window popup.
+        goHomeCleanly(currentService)
       }
 
       val shown = showOverlay(currentService, attemptsToday, source)
@@ -479,7 +501,8 @@ object HabitGuard {
         // (Telegram's media viewer, for example). With no block screen to cover it, Home
         // is the only thing that actually protects the user.
         if (!overlayShown && currentService.foregroundPackage() == packageHint) {
-          currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+          currentService.dismissFloatingWindows(packageHint)
+          goHomeCleanly(currentService)
         }
         return
       }
@@ -502,6 +525,7 @@ object HabitGuard {
     val currentService = service ?: return
     dismissing = true
     postDismissGraceUntil = SystemClock.elapsedRealtime() + POST_DISMISS_GRACE_MS
+    AiVisualScanner.stop()
     StayFocusedBrowserEngine.urlText = SAFE_REDIRECT_URL
     try {
       overlay?.cancelAutoHide()
@@ -509,15 +533,59 @@ object HabitGuard {
       Log.w(TAG, "cancelAutoHide failed: ${error.message}")
     }
     runOnMain {
+      // Close any floating mini-window of the blocked app right away and again after the
+      // Home transition, so HyperOS can never leave it parked on the launcher.
+      currentService.dismissFloatingWindows(blockedPackageHint)
+      scheduleFloatingWindowDismiss(currentService, blockedPackageHint)
       // Home FIRST, while the opaque overlay still covers the browser, so the page can
       // never flash underneath. The window is removed 180 ms later.
-      try {
-        currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-      } catch (error: Throwable) {
-        Log.w(TAG, "Home action failed: ${error.message}")
-      }
+      goHomeCleanly(currentService)
       mainHandler.removeCallbacks(hideAfterDismiss)
       mainHandler.postDelayed(hideAfterDismiss, DISMISS_HIDE_DELAY_MS)
+    }
+  }
+
+  /**
+   * Closes the blocked app's floating / mini-window half a second after the Home transition
+   * starts. HyperOS spawns its floating popup while animating, so one check at 0 ms is not
+   * enough: 250 ms and 550 ms catch it as soon as it appears.
+   */
+  private fun scheduleFloatingWindowDismiss(
+    currentService: HabitAccessibilityService,
+    targetPackage: String?
+  ) {
+    for (delay in FLOATING_WINDOW_RECHECK_MS) {
+      mainHandler.postDelayed(
+        { currentService.dismissFloatingWindows(targetPackage) },
+        delay
+      )
+    }
+  }
+
+  /**
+   * Clean exit to the launcher: starts the HOME activity directly from the bound
+   * AccessibilityService instead of firing BACK + HOME in the same frame. HyperOS shrinks an
+   * app into a floating mini-window when Back and Home collide during an activity/video
+   * transition; a single launcher intent avoids that freeform path entirely. Falls back to
+   * GLOBAL_ACTION_HOME only if the launcher intent cannot be started.
+   */
+  private fun goHomeCleanly(currentService: HabitAccessibilityService) {
+    val launched = try {
+      val intent = Intent(Intent.ACTION_MAIN).apply {
+        addCategory(Intent.CATEGORY_HOME)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+      }
+      currentService.startActivity(intent)
+      true
+    } catch (error: Throwable) {
+      Log.w(TAG, "Launcher intent failed: ${error.message}")
+      false
+    }
+    if (launched) return
+    try {
+      currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+    } catch (error: Throwable) {
+      Log.w(TAG, "Home action failed: ${error.message}")
     }
   }
 

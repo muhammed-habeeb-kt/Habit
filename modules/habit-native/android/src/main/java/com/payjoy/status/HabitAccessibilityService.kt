@@ -435,6 +435,13 @@ class HabitAccessibilityService : AccessibilityService() {
         return
       }
 
+      // While the block screen is up (or its Home transition is still settling), the blocked
+      // app must never be re-armed — even if HyperOS leaves a floating mini-window visible.
+      if (HabitGuard.isBlockFlowActive()) {
+        AiVisualScanner.stop()
+        return
+      }
+
       // Split-screen and floating windows first: the watched app or site can be visible
       // while the launcher or another app owns the focus, and this window's rectangle is
       // what the scanner crops to.
@@ -1346,13 +1353,16 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Closes every floating / picture-in-picture window on screen that offers the action.
+   * Closes floating / mini-window popups of the blocked app (or any partial app window).
    *
-   * A freeform window or a PiP player survives Back and Home: the block has to dismiss the
-   * window itself, which its root advertises through ACTION_DISMISS. Called only for a
-   * multi-window block, so a normal block never touches a window the user did not open.
+   * A freeform window or a PiP player survives Back and Home, and HyperOS can shrink a
+   * blocked app into a floating mini-window while the Home transition animates. Every
+   * partial app window is inspected and closed through ACTION_DISMISS, the legacy close
+   * action (0x00040000) or the mini-window header's own `×` control, whichever the window
+   * actually honours. [targetPackage] limits the pass to the blocked app; null closes any
+   * floating app window. Stops at every WebView so page content is never clicked.
    */
-  fun dismissFloatingWindows() {
+  fun dismissFloatingWindows(targetPackage: String? = null) {
     try {
       for (window in currentWindowList().orEmpty()) {
         if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
@@ -1362,21 +1372,181 @@ class HabitAccessibilityService : AccessibilityService() {
         } catch (error: Throwable) {
           null
         } ?: continue
-        val dismissId = try {
-          root.actionList?.firstOrNull { action ->
-            action.id == AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.id
-          }?.id
+        val owner = try {
+          root.packageName?.toString()
         } catch (error: Throwable) {
           null
-        } ?: continue
-        try {
-          root.performAction(dismissId)
-        } catch (error: Throwable) {
-          Log.w(TAG, "Window dismiss failed: ${error.message}")
         }
+        if (targetPackage != null && owner != targetPackage) continue
+        if (owner == packageName || (owner != null && isTransientOverlay(owner))) continue
+        if (dismissWindowRoot(root, window)) continue
       }
     } catch (error: Throwable) {
       Log.w(TAG, "Floating window dismiss unavailable: ${error.message}")
+    }
+  }
+
+  /** One closing attempt on a floating window: dismiss, legacy close, then the × control. */
+  private fun dismissWindowRoot(
+    root: AccessibilityNodeInfo,
+    window: AccessibilityWindowInfo
+  ): Boolean {
+    if (performCloseAction(root, AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS.id)) {
+      return true
+    }
+    if (performCloseAction(root, LEGACY_WINDOW_CLOSE_ACTION)) return true
+    val bounds = try {
+      Rect().also { window.getBoundsInScreen(it) }
+    } catch (error: Throwable) {
+      null
+    }
+    return clickMiniWindowClose(root, 0, intArrayOf(WINDOW_CLOSE_NODE_BUDGET), bounds)
+  }
+
+  /**
+   * Finds a node advertising [actionId] (root first, then child containers) and performs
+   * it. The root is also tried directly even without an advertised action, because some
+   * vendor mini-window containers accept the legacy id without listing it.
+   */
+  private fun performCloseAction(root: AccessibilityNodeInfo, actionId: Int): Boolean {
+    if (tryNodeCloseAction(root, actionId, isRoot = true)) return true
+    return findNodeWithCloseAction(root, actionId, 0, intArrayOf(WINDOW_CLOSE_NODE_BUDGET))
+  }
+
+  private fun tryNodeCloseAction(
+    node: AccessibilityNodeInfo,
+    actionId: Int,
+    isRoot: Boolean = false
+  ): Boolean {
+    val advertises = try {
+      node.actionList?.any { action -> action.id == actionId } == true
+    } catch (error: Throwable) {
+      false
+    }
+    if (!advertises && !isRoot) return false
+    return try {
+      node.performAction(actionId)
+    } catch (error: Throwable) {
+      false
+    }
+  }
+
+  private fun findNodeWithCloseAction(
+    node: AccessibilityNodeInfo,
+    actionId: Int,
+    depth: Int,
+    budget: IntArray
+  ): Boolean {
+    if (budget[0] <= 0 || depth > WINDOW_CLOSE_MAX_DEPTH) return false
+    budget[0] -= 1
+    val className = try {
+      node.className?.toString() ?: ""
+    } catch (error: Throwable) {
+      ""
+    }
+    if (isWebViewClass(className)) return false
+    if (depth > 0 && tryNodeCloseAction(node, actionId)) return true
+    val children = try {
+      node.childCount
+    } catch (error: Throwable) {
+      0
+    }
+    for (index in 0 until minOf(children, WINDOW_CLOSE_CHILD_LIMIT)) {
+      val child = try {
+        node.getChild(index)
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      if (findNodeWithCloseAction(child, actionId, depth + 1, budget)) return true
+    }
+    return false
+  }
+
+  /**
+   * Taps the mini-window header's own close control when the actions above are refused.
+   * Only the top control bar is read and page WebViews are pruned, so a close-looking
+   * button inside an app's content can never be clicked.
+   */
+  private fun clickMiniWindowClose(
+    node: AccessibilityNodeInfo,
+    depth: Int,
+    budget: IntArray,
+    windowBounds: Rect?
+  ): Boolean {
+    if (budget[0] <= 0 || depth > WINDOW_CLOSE_MAX_DEPTH) return false
+    budget[0] -= 1
+    val className = try {
+      node.className?.toString() ?: ""
+    } catch (error: Throwable) {
+      ""
+    }
+    if (isWebViewClass(className)) return false
+
+    if (isMiniWindowCloseControl(node, windowBounds)) {
+      val clicked = try {
+        node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+      } catch (error: Throwable) {
+        false
+      }
+      if (clicked) return true
+    }
+
+    val children = try {
+      node.childCount
+    } catch (error: Throwable) {
+      0
+    }
+    for (index in 0 until minOf(children, WINDOW_CLOSE_CHILD_LIMIT)) {
+      val child = try {
+        node.getChild(index)
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      if (clickMiniWindowClose(child, depth + 1, budget, windowBounds)) return true
+    }
+    return false
+  }
+
+  private fun isMiniWindowCloseControl(
+    node: AccessibilityNodeInfo,
+    windowBounds: Rect?
+  ): Boolean {
+    val visible = try {
+      node.isVisibleToUser
+    } catch (error: Throwable) {
+      true
+    }
+    if (!visible) return false
+    // Restrict to the window's top header strip where the HyperOS mini-window close sits.
+    if (windowBounds != null) {
+      val nodeBounds = Rect()
+      try {
+        node.getBoundsInScreen(nodeBounds)
+      } catch (error: Throwable) {
+        return false
+      }
+      val headerBottom = windowBounds.top + (windowBounds.height() * WINDOW_CLOSE_HEADER_RATIO).toInt()
+      if (nodeBounds.top > headerBottom) return false
+    }
+    val clickable = try {
+      node.isClickable ||
+        node.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_CLICK } == true
+    } catch (error: Throwable) {
+      false
+    }
+    if (!clickable) return false
+    val description = try {
+      (node.contentDescription ?: node.text)?.toString()?.lowercase() ?: ""
+    } catch (error: Throwable) {
+      ""
+    }
+    val viewId = try {
+      node.viewIdResourceName?.lowercase() ?: ""
+    } catch (error: Throwable) {
+      ""
+    }
+    return WINDOW_CLOSE_LABELS.any { token ->
+      description.contains(token) || viewId.contains(token)
     }
   }
 
@@ -2482,6 +2652,15 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val MULTI_WINDOW_HEIGHT_RATIO = 0.9f
     /** AccessibilityWindowInfo.TYPE_PICTURE_IN_PICTURE, kept as a literal for old APIs. */
     private const val WINDOW_TYPE_PICTURE_IN_PICTURE = 3
+    /** Legacy mini-window close action used by vendor freeform windows. */
+    private const val LEGACY_WINDOW_CLOSE_ACTION = 0x00040000
+    /** Runaway guards for the floating-window close walk. */
+    private const val WINDOW_CLOSE_NODE_BUDGET = 400
+    private const val WINDOW_CLOSE_MAX_DEPTH = 30
+    private const val WINDOW_CLOSE_CHILD_LIMIT = 40
+    /** Close controls live in the top 25% header of a mini-window. */
+    private const val WINDOW_CLOSE_HEADER_RATIO = 0.25f
+    private val WINDOW_CLOSE_LABELS = arrayOf("close", "dismiss", "exit")
     /** Ancestors walked above a tapped node to tell page content from browser chrome. */
     private const val WEBVIEW_ANCESTOR_DEPTH = 30
     /** Runaway guards for the private-mode walk: browser chrome is small, pages are pruned. */
