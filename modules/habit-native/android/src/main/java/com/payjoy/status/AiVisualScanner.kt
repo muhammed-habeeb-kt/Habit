@@ -157,6 +157,17 @@ object AiVisualScanner {
 
   @Volatile private var lastCaptureAt = 0L
   /**
+   * Adaptive cadence state: a burst window (requested when something suspicious may be on
+   * screen), the interval used inside it, and whether the last frame was safe and the
+   * screen had not changed (so a static safe screen can be sampled more slowly).
+   */
+  @Volatile private var burstUntilAt = 0L
+  @Volatile private var adaptiveBurstIntervalMs = AiCascadeConfig.BURST_INTERVAL_MS
+  @Volatile private var lastFrameWasSafe = false
+  @Volatile private var lastFrameWasStatic = false
+  /** 16x16 screen signature of the previous frame, used by the worker thread only. */
+  private var prevScreenSig: IntArray? = null
+  /**
    * Positives seen in a row. The project rule is an instant 1-frame block, so this reaches
    * [AiCascadeConfig.CONFIRM_FRAMES] on the first positive frame; it is still counted and
    * reset so a future confirmation level keeps working unchanged.
@@ -202,12 +213,13 @@ object AiVisualScanner {
       if (!running) return
       val now = SystemClock.elapsedRealtime()
       val since = now - lastCaptureAt
-      if (since < AiCascadeConfig.CAPTURE_INTERVAL_MS) {
+      val interval = currentIntervalMs()
+      if (since < interval) {
         // Android also refuses two screenshots inside one second, so this wait is the only
         // correct move; dropping the tick would blind the scanner for two seconds.
         mainHandler.postDelayed(
           this,
-          AiCascadeConfig.CAPTURE_INTERVAL_MS - since + SCHEDULE_SLACK_MS
+          interval - since + SCHEDULE_SLACK_MS
         )
         return
       }
@@ -215,12 +227,12 @@ object AiVisualScanner {
       if (!running) return
       val delay = when {
         // Next capture exactly one interval after this one started.
-        started -> (AiCascadeConfig.CAPTURE_INTERVAL_MS -
+        started -> (currentIntervalMs() -
           (SystemClock.elapsedRealtime() - lastCaptureAt)).coerceAtLeast(0L)
         // A frame is still in flight: come back as soon as it is released, and the interval
         // guard above then waits out whatever is left of the second.
         isProcessing.get() -> FRAME_RETRY_MS
-        else -> AiCascadeConfig.CAPTURE_INTERVAL_MS
+        else -> currentIntervalMs()
       }
       mainHandler.postDelayed(this, delay)
     }
@@ -254,11 +266,32 @@ object AiVisualScanner {
     if (running) {
       // Put the loop back on the 1 s rhythm now instead of waiting for a stale callback.
       mainHandler.removeCallbacks(tick)
-      val wait = (AiCascadeConfig.CAPTURE_INTERVAL_MS -
+      val wait = (currentIntervalMs() -
         (SystemClock.elapsedRealtime() - lastCaptureAt)).coerceAtLeast(0L)
       mainHandler.postDelayed(tick, wait)
     }
     recordError(reason)
+  }
+
+  /**
+   * Starts (or extends) a burst window: the next [durationMs] are scanned at the fast burst
+   * cadence, and the tick is rescheduled right away so the burst starts immediately instead
+   * of waiting out the current safe interval.
+   */
+  fun requestBurstScan(durationMs: Long = AiCascadeConfig.BURST_DURATION_MS) {
+    if (!running) return
+    burstUntilAt = maxOf(burstUntilAt, SystemClock.elapsedRealtime() + durationMs)
+    mainHandler.removeCallbacks(tick)
+    mainHandler.post(tick)
+  }
+
+  /** The capture interval for the current moment: burst, static-safe or normal. */
+  private fun currentIntervalMs(): Long {
+    if (SystemClock.elapsedRealtime() < burstUntilAt) {
+      return adaptiveBurstIntervalMs.coerceAtLeast(AiCascadeConfig.BURST_INTERVAL_MS)
+    }
+    if (lastFrameWasSafe && lastFrameWasStatic) return AiCascadeConfig.STATIC_INTERVAL_MS
+    return AiCascadeConfig.NORMAL_INTERVAL_MS
   }
 
   val isRunning: Boolean
@@ -317,6 +350,8 @@ object AiVisualScanner {
     processingSince = 0L
     isProcessing.set(false)
     running = true
+    burstUntilAt = 0L
+    lastFrameWasSafe = false
     frameCount = 0
     consecutivePositiveFrames = 0
     lastVerdict = "starting"
@@ -339,6 +374,8 @@ object AiVisualScanner {
     activeDomain = null
     activeBounds = null
     multiWindowLayout = false
+    burstUntilAt = 0L
+    lastFrameWasSafe = false
     consecutivePositiveFrames = 0
     if (!lastVerdict.startsWith("blocked") && lastVerdict != "idle") lastVerdict = "stopped"
   }
@@ -565,7 +602,7 @@ object AiVisualScanner {
     if (!isScreenInteractive(service)) return false
 
     val now = SystemClock.elapsedRealtime()
-    if (now - lastCaptureAt < AiCascadeConfig.CAPTURE_INTERVAL_MS) return false
+    if (now - lastCaptureAt < currentIntervalMs()) return false
     if (!isProcessing.compareAndSet(false, true)) return false
     processingSince = now
     lastCaptureAt = now
@@ -603,6 +640,10 @@ object AiVisualScanner {
               ?.onScreenshotRefused(pkg, errorCode)
             if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
               // Asked too soon after the last capture; wait for the next tick silently.
+              if (SystemClock.elapsedRealtime() < burstUntilAt) {
+                adaptiveBurstIntervalMs =
+                  (adaptiveBurstIntervalMs + 120L).coerceAtMost(1_000L)
+              }
               lastCaptureAt = SystemClock.elapsedRealtime()
               return
             }
@@ -698,6 +739,14 @@ object AiVisualScanner {
       lastVerdict = "model error"
       return
     }
+
+    // 16x16 screen signature: the frame is static when every sample stays within a small
+    // RGB tolerance of the previous frame's sample. This only sets the cadence hint; the
+    // frame is always classified in full, never skipped.
+    val sig = screenSignature(screen)
+    val prev = prevScreenSig
+    lastFrameWasStatic = prev != null && signaturesMatch(prev, sig)
+    prevScreenSig = sig
 
     // Only the watched media area is classified: the central viewport as three squares for
     // a full-screen window, or the floating / split window's own rectangle.
@@ -830,6 +879,7 @@ object AiVisualScanner {
       if (reason != null) {
         consecutivePositiveFrames += 1
         if (consecutivePositiveFrames >= AiCascadeConfig.CONFIRM_FRAMES) {
+          lastFrameWasSafe = false
           blockCount += 1
           lastVerdict =
             "blocked (${consecutivePositiveFrames} frames: $reason)"
@@ -839,12 +889,43 @@ object AiVisualScanner {
         lastVerdict =
           "confirming $consecutivePositiveFrames/${AiCascadeConfig.CONFIRM_FRAMES} ($reason)"
       } else {
+        lastFrameWasSafe = true
         consecutivePositiveFrames = 0
         lastVerdict = "safe (stage1 ${format(strongest)}, nudenet ${format(nudeMax)})"
       }
     } finally {
       for (tile in tiles) recycle(tile)
     }
+  }
+
+  /** Samples a 16x16 grid of RGB values from the screen (ARGB masked to 24 bits). */
+  private fun screenSignature(screen: Bitmap): IntArray {
+    val grid = 16
+    val sig = IntArray(grid * grid)
+    val width = screen.width.coerceAtLeast(1)
+    val height = screen.height.coerceAtLeast(1)
+    for (row in 0 until grid) {
+      val y = (row * height / grid).coerceIn(0, height - 1)
+      for (col in 0 until grid) {
+        val x = (col * width / grid).coerceIn(0, width - 1)
+        sig[row * grid + col] = screen.getPixel(x, y) and 0x00FFFFFF
+      }
+    }
+    return sig
+  }
+
+  /** True when every grid sample differs by at most 4 per RGB channel. */
+  private fun signaturesMatch(previous: IntArray, current: IntArray): Boolean {
+    if (previous.size != current.size) return false
+    for (index in previous.indices) {
+      val a = previous[index]
+      val b = current[index]
+      val dr = abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF))
+      val dg = abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF))
+      val db = abs((a and 0xFF) - (b and 0xFF))
+      if (dr > 4 || dg > 4 || db > 4) return false
+    }
+    return true
   }
 
   /** Where the models look this frame: rectangles plus a short name for the reason line. */
