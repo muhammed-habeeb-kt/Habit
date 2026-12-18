@@ -74,7 +74,7 @@ object AiVisualScanner {
    * released and the next 1 s tick fires a fresh capture, so the scanner is never blind
    * for longer than one capture interval.
    */
-  private const val FRAME_TIMEOUT_MS = 2_000L
+  private const val FRAME_TIMEOUT_MS = 1_200L
   /**
    * A tick can land a few milliseconds early (a rescheduled watchdog tick, a late capture
    * start). Instead of burning the whole tick — two blind seconds — the exact remainder of
@@ -992,9 +992,12 @@ object AiVisualScanner {
         val porn = probability(output, 3)
         val explicit = porn + hentai
         val combined = explicit + thresholds.sexyWeight * probability(output, 4)
+        val skinBacked = result.skinRatio >= AiCascadeConfig.HENTAI_SKIN_TRUST_RATIO &&
+          (porn + probability(output, 1)) >= AiCascadeConfig.POSITIVE_SKIN_PORN_HENTAI
         val positive = combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
           explicit >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
-          probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY
+          probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY ||
+          skinBacked
         if (positive) {
           val tileReason = "stage1 ${describeTile(index, result, 0f)}"
           if (blockOnPositive(pkg, plan.floating, tileReason, 0f)) return
@@ -1002,16 +1005,27 @@ object AiVisualScanner {
         }
       }
 
-      // Stage 2 is additive and also evaluated tile-by-tile, center first: the first gated
-      // tile that is positive blocks immediately instead of scoring the rest.
+      // Stage 2 is additive and runs on at most the two highest-scoring gated tiles (center
+      // first still breaks ties), so worst-case NudeNet latency is bounded; the first
+      // positive tile blocks immediately instead of scoring the rest.
+      val gatedTiles = ArrayList<Pair<Int, Float>>()
       for (index in tiles.indices) {
         val result = results[index] ?: continue
         val output = result.probabilities
-        val gated = combinedStage1Score(output, thresholds.sexyWeight) >=
-          AiCascadeConfig.STAGE2_GATE_SCORE ||
+        val score = combinedStage1Score(output, thresholds.sexyWeight)
+        val gated = score >= AiCascadeConfig.STAGE2_GATE_SCORE ||
           probability(output, 3) >= AiCascadeConfig.STAGE2_GATE_PORN ||
           probability(output, 4) >= AiCascadeConfig.STAGE2_GATE_SEXY
         if (!gated) continue
+        gatedTiles.add(index to score)
+      }
+      val stage2Order = gatedTiles
+        .sortedByDescending { it.second }
+        .take(2)
+        .map { it.first }
+      for (index in stage2Order) {
+        val result = results[index] ?: continue
+        val output = result.probabilities
         val s2Start = SystemClock.elapsedRealtime()
         val nude = stage2Detail(tiles[index])
         timing.s2Ms += (SystemClock.elapsedRealtime() - s2Start).coerceAtLeast(0L)
@@ -1030,9 +1044,12 @@ object AiVisualScanner {
           val porn = probability(output, 3)
           val explicit = porn + hentai
           val combined = explicit + thresholds.sexyWeight * probability(output, 4)
+          val skinBacked = result.skinRatio >= AiCascadeConfig.HENTAI_SKIN_TRUST_RATIO &&
+            (porn + probability(output, 1)) >= AiCascadeConfig.POSITIVE_SKIN_PORN_HENTAI
           combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
             explicit >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
             probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY ||
+            skinBacked ||
             nudeScore >= AiCascadeConfig.POSITIVE_NUDE
         }
         if (positive) {

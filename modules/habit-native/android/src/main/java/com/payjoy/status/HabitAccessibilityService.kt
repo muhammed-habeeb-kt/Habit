@@ -421,6 +421,8 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun updateAiScanner(eventPackage: String, eventType: Int? = null) {
     try {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+      // The block screen is up: routing would only churn stop/start on the blocked app.
+      if (HabitGuard.isBlockScreenShowing()) return
 
       // SystemUI (shade / volume panel), soft keyboards and Habit itself are transient
       // overlays, never a different app. Resolving and latching the real foreground package
