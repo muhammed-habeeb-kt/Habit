@@ -299,6 +299,21 @@ class HabitAccessibilityService : AccessibilityService() {
     // the cascade, so the browser verdict always wins over a late AI screenshot.
     updateAiScanner(pkg, safeEvent.eventType)
 
+    // A running watched loop reacts to user interaction at once: a tap, a window switch
+    // or a window-list change starts a burst window instead of waiting for the next normal
+    // interval, so fresh content is scored at the fast burst cadence immediately.
+    val activePkg = resolveForegroundPackage(pkg) ?: pkg
+    if (AiVisualScanner.isRunningForPackage(activePkg) &&
+      when (safeEvent.eventType) {
+        AccessibilityEvent.TYPE_VIEW_CLICKED,
+        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> true
+        else -> false
+      }
+    ) {
+      AiVisualScanner.requestBurstScan()
+    }
+
     if (pkg == packageName) return
     if (!isBrowserPackage(pkg)) return
     // The synchronous `StayFocusedBrowserEngine.offer` above already read this event's
@@ -423,7 +438,10 @@ class HabitAccessibilityService : AccessibilityService() {
       // passed, so it stays cheap while still refreshing a moved floating window.
       val now = SystemClock.elapsedRealtime()
       val throttle = if (browser) BROWSER_ROUTE_INTERVAL_MS else ROUTE_INTERVAL_MS
-      if (pkg == lastRoutedPackage && now - lastRoutedAt < throttle) return
+      // An explicit app switch while the cascade is not running starts it at 0 ms: the
+      // throttle must never delay arming a watched app or site the user just opened.
+      val bypassThrottle = appSwitch && !AiVisualScanner.isRunning
+      if (!bypassThrottle && pkg == lastRoutedPackage && now - lastRoutedAt < throttle) return
       lastRoutedPackage = pkg
       lastRoutedAt = now
 
