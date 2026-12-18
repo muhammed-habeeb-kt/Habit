@@ -57,8 +57,8 @@ object AiCascadeConfig {
    * chat list must never classify an avatar, so both are cropped away and only the central
    * viewport (right edge 96% keeps a 4% scrollbar strip out as well) is scored.
    */
-  const val MEDIA_LEFT_RATIO = 0.18f
-  const val MEDIA_RIGHT_RATIO = 0.96f
+  const val MEDIA_LEFT_RATIO = 0.08f
+  const val MEDIA_RIGHT_RATIO = 0.92f
   const val MEDIA_TOP_RATIO = 0.14f
   const val MEDIA_BOTTOM_RATIO = 0.88f
 
@@ -79,8 +79,8 @@ object AiCascadeConfig {
    * media. Only a substantial exposed-body region counts, which is what a video / post
    * shows and a profile picture never does.
    */
-  const val MIN_NUDE_BOX_RATIO = 0.18f
-  const val MIN_NUDE_BOX_AREA_RATIO = 0.04f
+  const val MIN_NUDE_BOX_RATIO = 0.12f
+  const val MIN_NUDE_BOX_AREA_RATIO = 0.025f
 
   /**
    * Consecutive positive frames needed before the block screen appears.
