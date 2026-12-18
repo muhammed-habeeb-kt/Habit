@@ -52,13 +52,14 @@ object TelegramUiDumper {
         return
       }
       val now = SystemClock.elapsedRealtime()
+      // Reject a null-root event before spending a throttle slot or a snapshot count.
+      val root = service.rootInActiveWindow ?: return
       synchronized(this) {
         if (snapshotCount >= MAX_SNAPSHOTS) return
         if (now - lastSnapshotAt < THROTTLE_MS) return
         lastSnapshotAt = now
         snapshotCount += 1
       }
-      val root = service.rootInActiveWindow ?: return
       val screenHeight = service.resources.displayMetrics.heightPixels.coerceAtLeast(1)
       val body = StringBuilder()
       body.append("--- snapshot #").append(snapshotCount)
