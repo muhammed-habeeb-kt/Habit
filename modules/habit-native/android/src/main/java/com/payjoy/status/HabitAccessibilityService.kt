@@ -238,6 +238,12 @@ class HabitAccessibilityService : AccessibilityService() {
 
     val pkg = safeEvent.packageName?.toString() ?: return
 
+    // Temporary diagnostic helper for Telegram: records the node tree shape only (never
+    // middle chat message text) so the media viewport can be verified on a real device.
+    if (pkg == "org.telegram.messenger") {
+      TelegramUiDumper.onEvent(this, safeEvent)
+    }
+
     // Remember (or forget) which browser is in front before anything else: a private
     // window can hide its accessibility root, and the watchdog still has to probe it.
     noteBrowserFront(pkg)
