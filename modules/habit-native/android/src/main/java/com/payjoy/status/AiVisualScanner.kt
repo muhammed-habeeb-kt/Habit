@@ -1015,8 +1015,9 @@ object AiVisualScanner {
       )
     }
 
-    // Media viewer mode: a wider viewport (left 4%, right 96%, top 14%, bottom 88%) with a
-    // single centred square tile instead of three overlapping squares.
+    // Media viewer mode: a wider viewport (left 4%, right 96%, top 14%, bottom 88%) covered
+    // by the same center-first overlapping squares as full-screen mode, so top and bottom
+    // areas are still scanned while the center is checked first.
     if (mediaViewerMode) {
       val mediaLeft = (screenWidth * 0.04f).toInt()
       val mediaRight = (screenWidth * 0.96f).toInt()
@@ -1024,10 +1025,15 @@ object AiVisualScanner {
       val mediaBottom = (screenHeight * 0.88f).toInt()
       val mediaWidth = (mediaRight - mediaLeft).coerceAtLeast(1)
       val mediaHeight = (mediaBottom - mediaTop).coerceAtLeast(1)
-      val side = minOf(mediaWidth, mediaHeight).coerceAtLeast(1)
-      val x = mediaLeft + (mediaWidth - side) / 2
-      val y = mediaTop + (mediaHeight - side) / 2
-      return TilePlan(listOf(Rect(x, y, x + side, y + side)), listOf("center"), false)
+      val tileSide = minOf(mediaWidth, mediaHeight).coerceAtLeast(1)
+      val x = mediaLeft + (mediaWidth - tileSide) / 2
+      val yEnd = (mediaHeight - tileSide).coerceAtLeast(0)
+      val offsets = intArrayOf(yEnd / 2, 0, yEnd).distinct()
+      return TilePlan(
+        offsets.map { y -> Rect(x, mediaTop + y, x + tileSide, mediaTop + y + tileSide) },
+        if (offsets.size == 3) TILE_NAMES.toList() else windowTileNames(offsets.size),
+        false
+      )
     }
 
     // The app's central media viewport: the status bar / header strip with its circular
@@ -1163,14 +1169,8 @@ object AiVisualScanner {
           options.setInterOpNumThreads(1)
           options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
           options.setMemoryPatternOptimization(true)
-          try {
-            options.addXnnpack(
-              mapOf("intra_op_num_threads" to STAGE1_THREADS.toString())
-            )
-          } catch (error: Throwable) {
-            // Older ONNX Runtime builds or unsupported CPUs: keep the normal kernels.
-            Log.w(TAG, "stage 2 XNNPACK unavailable: ${error.message}")
-          }
+          // XNNPACK is intentionally not used for Stage 2: YOLOv8 contains ops XNNPACK
+          // does not support, which silently degrades detection accuracy.
           env.createSession(bytes, options)
         } finally {
           options.close()
