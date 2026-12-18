@@ -309,15 +309,13 @@ class HabitAccessibilityService : AccessibilityService() {
     // or a window-list change starts a burst window instead of waiting for the next normal
     // interval, so fresh content is scored at the fast burst cadence immediately.
     val activePkg = resolveForegroundPackage(pkg) ?: pkg
-    if (AiVisualScanner.isRunningForPackage(activePkg) &&
+    if (AiVisualScanner.isRunningForPackage(activePkg)) {
       when (safeEvent.eventType) {
         AccessibilityEvent.TYPE_VIEW_CLICKED,
         AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> true
-        else -> false
+        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> AiVisualScanner.requestBurstScan()
+        AccessibilityEvent.TYPE_VIEW_SCROLLED -> AiVisualScanner.requestBurstScan(3_500L)
       }
-    ) {
-      AiVisualScanner.requestBurstScan()
     }
 
     if (pkg == packageName) return
@@ -438,6 +436,17 @@ class HabitAccessibilityService : AccessibilityService() {
       val browser = isBrowserPackage(pkg)
       // An explicit app switch is the ONLY thing that may stop a healthy loop.
       val appSwitch = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+
+      // Telegram: the home chat list is all avatars and must never be scanned, while a media
+      // viewer gets the wider single-tile crop.
+      if (pkg == "org.telegram.messenger") {
+        val (isHomeChatList, isMediaViewer) = analyzeTelegramScreen(rootInActiveWindow)
+        if (isHomeChatList) {
+          AiVisualScanner.stop()
+          return
+        }
+        AiVisualScanner.setMediaViewerMode(isMediaViewer)
+      }
 
       // Every event comes through here, and TYPE_WINDOW_CONTENT_CHANGED can fire dozens of
       // times a second. Routing is only re-run when the package changes or the throttle has
@@ -1980,6 +1989,147 @@ class HabitAccessibilityService : AccessibilityService() {
     return null
   }
 
+  /**
+   * Bounded Telegram screen classifier: (isHomeChatList, isMediaViewer).
+   *
+   * Only nodes belonging to Telegram are read, and at most 140 nodes / depth 13 are walked,
+   * so this is cheap enough to run on every event and window pass.
+   */
+  private fun analyzeTelegramScreen(root: AccessibilityNodeInfo?): Pair<Boolean, Boolean> {
+    if (root == null) return false to false
+    val rootPackage = try {
+      root.packageName?.toString()
+    } catch (error: Throwable) {
+      null
+    }
+    if (rootPackage != "org.telegram.messenger") return false to false
+
+    val rootBounds = Rect()
+    try {
+      root.getBoundsInScreen(rootBounds)
+    } catch (error: Throwable) {
+      rootBounds.set(0, 0, 0, 0)
+    }
+    if (rootBounds.height() <= 0) {
+      val metrics = resources.displayMetrics
+      rootBounds.set(0, 0, metrics.widthPixels, metrics.heightPixels)
+    }
+    val topLimit = rootBounds.top + (rootBounds.height() * 0.2f).toInt()
+
+    val whitespace = Regex("\\s+")
+    val labels = ArrayList<String>(140)
+    var hasPhotoEditor = false
+    var hasSeekBar = false
+    var hasSurfaceView = false
+    var hasForward = false
+    var hasSearchChatsEditText = false
+    var hasNewMessage = false
+    var hasMessage = false
+    var hasChats = false
+    var topGoBack = false
+    var topForward = false
+    var topPhotoOrPlayer = false
+
+    var visited = 0
+    val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+    stack.add(root to 0)
+    while (stack.isNotEmpty() && visited < 140) {
+      val (node, depth) = stack.removeLast()
+      if (depth > 13) continue
+      visited += 1
+
+      val className = try {
+        node.className?.toString() ?: ""
+      } catch (error: Throwable) {
+        ""
+      }
+      val bounds = Rect()
+      var centerY = rootBounds.top
+      try {
+        node.getBoundsInScreen(bounds)
+        centerY = bounds.centerY()
+      } catch (error: Throwable) {
+        // stale node: treat its position as the top edge
+      }
+      val inTop = centerY <= topLimit
+      val isSeekBar = className.contains("SeekBar")
+      val isSurfaceView = className.contains("SurfaceView")
+      val isEditText = className.contains("EditText")
+      if (isSeekBar) {
+        hasSeekBar = true
+        if (inTop) topPhotoOrPlayer = true
+      }
+      if (isSurfaceView) {
+        hasSurfaceView = true
+        if (inTop) topPhotoOrPlayer = true
+      }
+
+      val rawTexts = ArrayList<String>(2)
+      try {
+        node.text?.toString()?.let { rawTexts.add(it) }
+      } catch (error: Throwable) {
+        // ignore
+      }
+      try {
+        node.contentDescription?.toString()?.let { rawTexts.add(it) }
+      } catch (error: Throwable) {
+        // ignore
+      }
+      for (raw in rawTexts) {
+        val label = raw.lowercase().replace(whitespace, " ").trim()
+        if (label.isEmpty()) continue
+        labels.add(label)
+        if (label.contains("photo editor")) {
+          hasPhotoEditor = true
+          if (inTop) topPhotoOrPlayer = true
+        }
+        if (label == "forward" || label.startsWith("forward ") || label.contains("forward")) {
+          hasForward = true
+          if (inTop) topForward = true
+        }
+        if (label.contains("go back")) {
+          if (inTop) topGoBack = true
+        }
+        if (isEditText && label.contains("search chats")) hasSearchChatsEditText = true
+        if (label.contains("new message")) hasNewMessage = true
+        if (label == "message" || label == "new message") hasMessage = true
+        if (label == "chats" || label.contains("search chats")) hasChats = true
+      }
+      if (depth < 13) {
+        val childCount = try {
+          node.childCount
+        } catch (error: Throwable) {
+          0
+        }
+        for (index in 0 until childCount) {
+          val child = try {
+            node.getChild(index)
+          } catch (error: Throwable) {
+            null
+          }
+          if (child != null) stack.add(child to depth + 1)
+        }
+      }
+    }
+
+    val homeMarkers = intArrayOf(0, 0, 0, 0)
+    val markerNames = arrayOf("chats", "contacts", "settings", "profile")
+    for (label in labels) {
+      for (index in markerNames.indices) {
+        if (label == markerNames[index]) homeMarkers[index] = 1
+      }
+    }
+    val markerCount = homeMarkers[0] + homeMarkers[1] + homeMarkers[2] + homeMarkers[3]
+
+    val isHomeChatList = !hasPhotoEditor && !hasSeekBar && !hasSurfaceView && !hasForward &&
+      hasSearchChatsEditText && hasNewMessage && markerCount >= 3
+
+    val isMediaViewer = topGoBack && topForward && topPhotoOrPlayer &&
+      !hasMessage && !hasChats
+
+    return isHomeChatList to isMediaViewer
+  }
+
   /** A visible window the screenshot cascade should watch, with its screen rectangle. */
   private data class WatchedWindow(
     val packageName: String,
@@ -2014,6 +2164,16 @@ class HabitAccessibilityService : AccessibilityService() {
       } ?: continue
       val windowPackage = packageOfWindow(window) ?: continue
       if (windowPackage == packageName || windowPackage == SYSTEM_UI_PACKAGE) continue
+
+      if (windowPackage == "org.telegram.messenger") {
+        val (isHomeChatList, isMediaViewer) =
+          analyzeTelegramScreen(rootInActiveWindow ?: root)
+        if (isHomeChatList) {
+          AiVisualScanner.stop()
+          return null
+        }
+        AiVisualScanner.setMediaViewerMode(isMediaViewer)
+      }
 
       // A browser is guarded by its website, exactly like the foreground path: being in the
       // app list as well must not turn a whole browser into a watched app.
