@@ -49,10 +49,11 @@ import kotlin.math.min
  *    screenshot and classifies it, so a still explicit image is re-scored every second and
  *    the loop can never fall behind the content.
  *
- * Nothing is ever written to disk and every frame always blocks for real: the calibration
- * recorder is gone, so there is no dry-run switch left to suppress a block screen. Every
- * bitmap and hardware buffer is released in a `finally` block, and models are loaded lazily
- * on the scanner thread.
+ * No image is ever written to disk: only numeric per-frame diagnostic rows through
+ * [AiDiagCsvLogger]. Every frame always blocks for real: the calibration recorder is gone,
+ * so there is no dry-run switch left to suppress a block screen. Every bitmap and hardware
+ * buffer is released in a `finally` block, and models are loaded lazily on the scanner
+ * thread.
  *
  * Every failure is recorded instead of swallowed: the foreground notification reads
  * [summary] and the bridge exposes [statusMap], so a screenshot error, a broken model or a
@@ -124,6 +125,28 @@ object AiVisualScanner {
     AiCascadeConfig.STAGE2_INPUT_SIZE * AiCascadeConfig.STAGE2_INPUT_SIZE
   private const val STAGE1_BYTES = STAGE1_PIXELS * 3 * 4
   private const val STAGE2_BYTES = STAGE2_PIXELS * 3 * 4
+  /** Per-capture diagnostics for one CSV row; only one frame is in flight at a time. */
+  private class FrameDiag(
+    val generation: Int,
+    val gapMs: Long,
+    val captureStartAt: Long
+  ) {
+    @Volatile var capMs: Long = 0L
+    @Volatile var totalMs: Long = 0L
+    @Volatile var s1Ms: Long = 0L
+    @Volatile var s2Ms: Long = 0L
+    @Volatile var tiles: Int = 0
+    @Volatile var staticScreen: Boolean = false
+    @Volatile var s1Score: Float = 0f
+    @Volatile var s1Porn: Float = 0f
+    @Volatile var s1Sexy: Float = 0f
+    @Volatile var s1Hentai: Float = 0f
+    @Volatile var skin: Float = 0f
+    @Volatile var s2Score: Float = 0f
+    @Volatile var s2Class: String? = null
+    @Volatile var error: String? = null
+  }
+
   private val mainHandler = Handler(Looper.getMainLooper())
   private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(runnable, "habit-ai-cascade").apply { isDaemon = true }
@@ -160,6 +183,13 @@ object AiVisualScanner {
    * centred square tile instead of three overlapping squares.
    */
   @Volatile private var mediaViewerMode = false
+
+  /** Application context for diagnostic rows written from any thread. */
+  @Volatile private var diagContext: Context? = null
+  /** Start of the previous capture, used only for the diagnostic gap column. */
+  @Volatile private var lastCaptureStartAt = 0L
+  /** Timing of the single in-flight frame, or null when none is being captured. */
+  @Volatile private var activeFrame: FrameDiag? = null
 
   @Volatile private var lastCaptureAt = 0L
   /**
@@ -265,6 +295,10 @@ object AiVisualScanner {
    * screenshot is taken as soon as the interval allows.
    */
   private fun abandonFrame(reason: String) {
+    val frame = activeFrame
+    val abandonPackage = activePackage
+    val abandonContext = activeService?.applicationContext ?: diagContext
+    activeFrame = null
     captureGeneration.incrementAndGet()
     processingSince = 0L
     isProcessing.set(false)
@@ -274,6 +308,22 @@ object AiVisualScanner {
       val wait = (currentIntervalMs() -
         (SystemClock.elapsedRealtime() - lastCaptureAt)).coerceAtLeast(0L)
       mainHandler.postDelayed(tick, wait)
+    }
+    if (abandonContext != null) {
+      val capMs = if (frame != null) {
+        (SystemClock.elapsedRealtime() - frame.captureStartAt).coerceAtLeast(0L)
+      } else {
+        0L
+      }
+      logDiag(
+        context = abandonContext,
+        event = "error",
+        pkg = abandonPackage,
+        gapMs = frame?.gapMs ?: 0L,
+        capMs = capMs,
+        verdict = lastVerdict,
+        error = reason
+      )
     }
     recordError(reason)
   }
@@ -350,6 +400,9 @@ object AiVisualScanner {
     activeDomain = domain
     activeBounds = windowBounds?.let { Rect(it) }
     multiWindowLayout = floatingLayout
+    diagContext = service.applicationContext
+    lastCaptureStartAt = 0L
+    activeFrame = null
     // A website block names the site (`• AI • TELEGRAM.ORG`); an app block names the app.
     appLabel = domain?.uppercase() ?: appLabelFor(service.applicationContext, packageName)
     // A frame from an earlier loop (or one the watchdog abandoned) must never block the
@@ -364,6 +417,13 @@ object AiVisualScanner {
     frameCount = 0
     consecutivePositiveFrames = 0
     lastVerdict = "starting"
+    logDiag(
+      context = service.applicationContext,
+      event = "start",
+      pkg = packageName,
+      mediaViewer = mediaViewerMode,
+      verdict = lastVerdict
+    )
     mainHandler.removeCallbacks(tick)
     mainHandler.post(tick)
   }
@@ -373,7 +433,12 @@ object AiVisualScanner {
   }
 
   /** Stops the loop and drops the borderline-frame memory. Safe from any thread. */
-  fun stop() {
+  fun stop(reason: String? = null) {
+    val wasRunning = running
+    val stopPackage = activePackage
+    val stopMediaViewer = mediaViewerMode
+    val stopStatic = lastFrameWasStatic
+    val stopContext = activeService?.applicationContext ?: diagContext
     running = false
     mainHandler.removeCallbacks(tick)
     mainHandler.removeCallbacks(frameWatchdog)
@@ -382,6 +447,8 @@ object AiVisualScanner {
     captureGeneration.incrementAndGet()
     processingSince = 0L
     isProcessing.set(false)
+    activeFrame = null
+    lastCaptureStartAt = 0L
     activeService = null
     activePackage = null
     activeDomain = null
@@ -392,6 +459,17 @@ object AiVisualScanner {
     lastFrameWasStatic = false
     consecutivePositiveFrames = 0
     if (!lastVerdict.startsWith("blocked") && lastVerdict != "idle") lastVerdict = "stopped"
+    if (wasRunning && stopContext != null) {
+      logDiag(
+        context = stopContext,
+        event = "stop",
+        pkg = stopPackage,
+        mediaViewer = stopMediaViewer,
+        staticScreen = stopStatic,
+        verdict = lastVerdict,
+        error = reason
+      )
+    }
   }
 
   /** Called the moment the block screen appears: no point classifying a covered screen. */
@@ -620,10 +698,18 @@ object AiVisualScanner {
     if (!isProcessing.compareAndSet(false, true)) return false
     processingSince = now
     lastCaptureAt = now
+    val gapMs = if (lastCaptureStartAt != 0L) {
+      (now - lastCaptureStartAt).coerceAtLeast(0L)
+    } else {
+      0L
+    }
+    lastCaptureStartAt = now
     // The watchdog and every callback share this generation: whoever abandons the frame
     // first invalidates the other's callback, so a dropped frame can never wedge the loop
     // or be analysed out of order.
     val generation = captureGeneration.incrementAndGet()
+    val timing = FrameDiag(generation = generation, gapMs = gapMs, captureStartAt = now)
+    activeFrame = timing
     mainHandler.removeCallbacks(frameWatchdog)
     mainHandler.postDelayed(frameWatchdog, FRAME_TIMEOUT_MS)
 
@@ -644,7 +730,7 @@ object AiVisualScanner {
                 closeScreenshot(screenshot)
                 return@execute
               }
-              handleScreenshot(pkg, screenshot)
+              handleScreenshot(pkg, screenshot, timing)
             }
           }
 
@@ -653,6 +739,20 @@ object AiVisualScanner {
             mainHandler.removeCallbacks(frameWatchdog)
             processingSince = 0L
             isProcessing.set(false)
+            activeFrame = null
+            val errorName = screenshotErrorName(errorCode)
+            val capMs = (SystemClock.elapsedRealtime() - timing.captureStartAt)
+              .coerceAtLeast(0L)
+            logDiag(
+              context = service.applicationContext,
+              event = "error",
+              pkg = pkg,
+              mediaViewer = mediaViewerMode,
+              gapMs = timing.gapMs,
+              capMs = capMs,
+              verdict = lastVerdict,
+              error = "screenshot failed: $errorName"
+            )
             // A refused frame is evidence too: inside a browser, the private-tab guard reads
             // the FLAG_SECURE refusal from this very capture, so a secure tab stays caught
             // even while the cascade owns Android's one-second screenshot quota.
@@ -664,7 +764,7 @@ object AiVisualScanner {
               // loop into a multi-second stall instead of keeping its original cadence.
               return
             }
-            recordError("screenshot failed: ${screenshotErrorName(errorCode)}")
+            recordError("screenshot failed: $errorName")
           }
         }
       )
@@ -673,8 +773,20 @@ object AiVisualScanner {
       if (generation == captureGeneration.get()) {
         processingSince = 0L
         isProcessing.set(false)
+        activeFrame = null
       }
-      recordError("takeScreenshot threw: ${describe(error)}")
+      val message = "takeScreenshot threw: ${describe(error)}"
+      logDiag(
+        context = service.applicationContext,
+        event = "error",
+        pkg = pkg,
+        mediaViewer = mediaViewerMode,
+        gapMs = gapMs,
+        capMs = (SystemClock.elapsedRealtime() - timing.captureStartAt).coerceAtLeast(0L),
+        verdict = lastVerdict,
+        error = message
+      )
+      recordError(message)
     }
     return true
   }
@@ -690,39 +802,50 @@ object AiVisualScanner {
 
   private fun handleScreenshot(
     pkg: String,
-    screenshot: AccessibilityService.ScreenshotResult
+    screenshot: AccessibilityService.ScreenshotResult,
+    timing: FrameDiag
   ) {
     var buffer: HardwareBuffer? = null
     var hardware: Bitmap? = null
     var screen: Bitmap? = null
+    var logContext: Context? = null
+    val handleStart = SystemClock.elapsedRealtime()
     try {
       val hardwareBuffer = screenshot.hardwareBuffer
       buffer = hardwareBuffer
       if (!isActive(pkg)) return
       val service = activeService ?: return
       val context = service.applicationContext
+      logContext = context
+      diagContext = context
 
       // HARDWARE bitmaps cannot be read pixel by pixel, so copy once to ARGB_8888.
       val hardwareBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
         ?: run {
+          timing.error = "could not wrap the screenshot buffer"
           recordError("could not wrap the screenshot buffer")
           return
         }
       hardware = hardwareBitmap
       val softwareBitmap = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
         ?: run {
+          timing.error = "could not copy the screenshot into ARGB_8888"
           recordError("could not copy the screenshot into ARGB_8888")
           return
         }
       screen = softwareBitmap
+      // Capture latency ends the moment the ARGB_8888 bitmap is ready to classify.
+      timing.capMs = (SystemClock.elapsedRealtime() - timing.captureStartAt).coerceAtLeast(0L)
 
       // A frame that really arrived proves the screenshot capability, which is what lets the
       // private-tab guard read HyperOS's ambiguous error 2 as a FLAG_SECURE private tab.
       (service as? HabitAccessibilityService)?.onScreenshotCaptured()
 
-      analyze(pkg, softwareBitmap, AiCascadeConfig.thresholds(context))
+      analyze(pkg, softwareBitmap, AiCascadeConfig.thresholds(context), timing)
     } catch (error: Throwable) {
-      recordError("frame failed: ${describe(error)}")
+      val message = "frame failed: ${describe(error)}"
+      timing.error = message
+      recordError(message)
     } finally {
       recycle(screen)
       recycle(hardware)
@@ -730,6 +853,32 @@ object AiVisualScanner {
         buffer?.close()
       } catch (error: Throwable) {
         Log.w(TAG, "buffer close failed: ${error.message}")
+      }
+      timing.totalMs = (SystemClock.elapsedRealtime() - handleStart).coerceAtLeast(0L)
+      val context = logContext ?: activeService?.applicationContext
+      if (context != null) {
+        logDiag(
+          context = context,
+          event = "frame",
+          pkg = pkg,
+          mediaViewer = mediaViewerMode,
+          tiles = timing.tiles,
+          staticScreen = timing.staticScreen,
+          gapMs = timing.gapMs,
+          capMs = timing.capMs,
+          s1Ms = timing.s1Ms,
+          s2Ms = timing.s2Ms,
+          totalMs = timing.totalMs,
+          s1Score = timing.s1Score,
+          s1Porn = timing.s1Porn,
+          s1Sexy = timing.s1Sexy,
+          s1Hentai = timing.s1Hentai,
+          skin = timing.skin,
+          s2Score = timing.s2Score,
+          s2Class = timing.s2Class,
+          verdict = lastVerdict,
+          error = timing.error
+        )
       }
       // Unconditional: whatever happened above (a throw, a block that stopped the loop, a
       // model error), this frame's pixels are gone and the in-flight guard must be free,
@@ -744,7 +893,8 @@ object AiVisualScanner {
   private fun analyze(
     pkg: String,
     screen: Bitmap,
-    thresholds: AiCascadeConfig.Thresholds
+    thresholds: AiCascadeConfig.Thresholds,
+    timing: FrameDiag
   ) {
     val service = activeService ?: return
     val context = service.applicationContext
@@ -754,6 +904,7 @@ object AiVisualScanner {
     if (!ensureModels(context)) {
       // Keep the loop alive: the model load is retried, and the notification shows why.
       lastVerdict = "model error"
+      timing.error = modelError ?: "models not ready"
       return
     }
 
@@ -764,6 +915,7 @@ object AiVisualScanner {
     val prev = prevScreenSig
     lastFrameWasStatic = prev != null && signaturesMatch(prev, sig)
     prevScreenSig = sig
+    timing.staticScreen = lastFrameWasStatic
 
     // Only the watched media area is classified: the central viewport as three squares for
     // a full-screen window, or the floating / split window's own rectangle.
@@ -780,6 +932,7 @@ object AiVisualScanner {
         tiles.add(tile)
         tileNames.add(plan.names.getOrElse(index) { "tile" })
       }
+      timing.tiles = tiles.size
 
       // Skin gate: a text / code / dashboard tile has (almost) no human skin, so its stage 1
       // output is not evidence on its own. Such a tile can only be positive when NudeNet
@@ -815,15 +968,26 @@ object AiVisualScanner {
       // Tiles are evaluated one-by-one, center first: the first tile that passes Stage 1
       // blocks on the spot, so a clear hit never spends time on the remaining tiles.
       val results = arrayOfNulls<Stage1Result>(tiles.size)
+      var haveBestTile = false
       for (index in tiles.indices) {
+        val s1Start = SystemClock.elapsedRealtime()
         val result = stage1Result(tiles[index])
+        timing.s1Ms += (SystemClock.elapsedRealtime() - s1Start).coerceAtLeast(0L)
         results[index] = result
         val allowed = stage1Allowed(result)
-        val score = combinedStage1Score(result.probabilities, thresholds.sexyWeight)
+        val output = result.probabilities
+        val score = combinedStage1Score(output, thresholds.sexyWeight)
+        if (!haveBestTile || score > timing.s1Score) {
+          haveBestTile = true
+          timing.s1Score = score
+          timing.s1Porn = probability(output, 3)
+          timing.s1Sexy = probability(output, 4)
+          timing.s1Hentai = probability(output, 1)
+          timing.skin = result.skinRatio
+        }
         if (allowed && score > strongest) strongest = score
         lastStage1Score = strongest
         if (!allowed) continue
-        val output = result.probabilities
         val hentai = if (hentaiTrusted(output, 0f)) probability(output, 1) else 0f
         val porn = probability(output, 3)
         val explicit = porn + hentai
@@ -848,8 +1012,14 @@ object AiVisualScanner {
           probability(output, 3) >= AiCascadeConfig.STAGE2_GATE_PORN ||
           probability(output, 4) >= AiCascadeConfig.STAGE2_GATE_SEXY
         if (!gated) continue
+        val s2Start = SystemClock.elapsedRealtime()
         val nude = stage2Detail(tiles[index])
+        timing.s2Ms += (SystemClock.elapsedRealtime() - s2Start).coerceAtLeast(0L)
         val nudeScore = nude.score
+        if (timing.s2Class == null || nudeScore > timing.s2Score) {
+          timing.s2Score = nudeScore
+          timing.s2Class = nude.className
+        }
         if (nudeScore > nudeMax) nudeMax = nudeScore
         lastStage2Score = nudeMax
         val allowed = stage1Allowed(result)
@@ -1481,7 +1651,7 @@ object AiVisualScanner {
     // A browser block names the website (`• AI • TELEGRAM.ORG`), an app block the app.
     val label = appLabel ?: domain?.uppercase() ?: appLabelFor(context, pkg)
     // Stop before the overlay exists so the covered screen is never classified again.
-    stop()
+    stop("blocked")
     HabitGuard.onAiMatch(
       context,
       "$pkg:ai-screenshot${domain?.let { ":$it" } ?: ""}",
@@ -1533,6 +1703,58 @@ object AiVisualScanner {
     lastError = message
     lastErrorAt = SystemClock.elapsedRealtime()
     Log.w(TAG, message)
+  }
+
+  /** Numbers-only diagnostic row; never allowed to affect the scan loop. */
+  @Suppress("LongParameterList")
+  private fun logDiag(
+    context: Context,
+    event: String,
+    pkg: String?,
+    mediaViewer: Boolean = false,
+    tiles: Int = 0,
+    staticScreen: Boolean = false,
+    gapMs: Long = 0L,
+    capMs: Long = 0L,
+    s1Ms: Long = 0L,
+    s2Ms: Long = 0L,
+    totalMs: Long = 0L,
+    s1Score: Float = 0f,
+    s1Porn: Float = 0f,
+    s1Sexy: Float = 0f,
+    s1Hentai: Float = 0f,
+    skin: Float = 0f,
+    s2Score: Float = 0f,
+    s2Class: String? = null,
+    verdict: String? = null,
+    error: String? = null
+  ) {
+    try {
+      AiDiagCsvLogger.logRow(
+        context = context,
+        event = event,
+        pkg = pkg,
+        mediaViewer = mediaViewer,
+        tiles = tiles,
+        staticScreen = staticScreen,
+        gapMs = gapMs,
+        capMs = capMs,
+        s1Ms = s1Ms,
+        s2Ms = s2Ms,
+        totalMs = totalMs,
+        s1Score = s1Score,
+        s1Porn = s1Porn,
+        s1Sexy = s1Sexy,
+        s1Hentai = s1Hentai,
+        skin = skin,
+        s2Score = s2Score,
+        s2Class = s2Class,
+        verdict = verdict,
+        error = error
+      )
+    } catch (error2: Throwable) {
+      Log.w(TAG, "diag log failed: ${error2.message}")
+    }
   }
 
   private fun screenshotErrorName(code: Int): String = when (code) {
