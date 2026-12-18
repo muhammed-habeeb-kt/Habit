@@ -97,10 +97,20 @@ object AiCascadeConfig {
    * A tile is a positive (18+) screen when any of these is reached. One positive tile in one
    * frame is enough to close the app ([CONFIRM_FRAMES]).
    */
-  const val POSITIVE_STAGE1_COMBINED = 0.38f
+  const val POSITIVE_STAGE1_COMBINED = 0.31f
   const val POSITIVE_STAGE1_EXPLICIT = 0.20f
-  const val POSITIVE_STAGE1_SEXY = 0.48f
+  const val POSITIVE_STAGE1_SEXY = 0.40f
   const val POSITIVE_NUDE = 0.20f
+
+  /**
+   * Skin-backed Porn + Hentai gate: a tile whose skin ratio reaches
+   * [HENTAI_SKIN_TRUST_RATIO] can be flagged by explicit `Porn + Hentai` alone at
+   * [POSITIVE_SKIN_PORN_HENTAI] (proven on a dim close-up clip: porn 0.128 + hentai 0.146
+   * with skin 0.168). Dark-mode UI with no skin still sits behind [SKIN_MIN_RATIO] and
+   * [HENTAI_SOLO_TRUST], so it can never false-block.
+   */
+  const val HENTAI_SKIN_TRUST_RATIO = 0.14f
+  const val POSITIVE_SKIN_PORN_HENTAI = 0.25f
 
   /**
    * Skin-tone gate (anti-UI false positive). A dark-mode or light-mode text / code /
