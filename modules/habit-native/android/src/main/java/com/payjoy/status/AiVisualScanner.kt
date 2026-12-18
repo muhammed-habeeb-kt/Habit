@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
+import androidx.core.content.ContextCompat
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -72,7 +73,7 @@ object AiVisualScanner {
    * released and the next 1 s tick fires a fresh capture, so the scanner is never blind
    * for longer than one capture interval.
    */
-  private const val FRAME_TIMEOUT_MS = 800L
+  private const val FRAME_TIMEOUT_MS = 2_000L
   /**
    * A tick can land a few milliseconds early (a rescheduled watchdog tick, a late capture
    * start). Instead of burning the whole tick — two blind seconds — the exact remainder of
@@ -154,6 +155,11 @@ object AiVisualScanner {
    * watched window is a floating one. A block then also closes the window itself.
    */
   @Volatile private var multiWindowLayout = false
+  /**
+   * Media viewer layout: when true, full-screen windows use a wide media viewport and one
+   * centred square tile instead of three overlapping squares.
+   */
+  @Volatile private var mediaViewerMode = false
 
   @Volatile private var lastCaptureAt = 0L
   /**
@@ -361,6 +367,10 @@ object AiVisualScanner {
     mainHandler.post(tick)
   }
 
+  fun setMediaViewerMode(enabled: Boolean) {
+    mediaViewerMode = enabled
+  }
+
   /** Stops the loop and drops the borderline-frame memory. Safe from any thread. */
   fun stop() {
     running = false
@@ -376,6 +386,7 @@ object AiVisualScanner {
     activeDomain = null
     activeBounds = null
     multiWindowLayout = false
+    mediaViewerMode = false
     burstUntilAt = 0L
     lastFrameWasSafe = false
     consecutivePositiveFrames = 0
@@ -618,7 +629,7 @@ object AiVisualScanner {
     try {
       service.takeScreenshot(
         Display.DEFAULT_DISPLAY,
-        worker,
+        ContextCompat.getMainExecutor(service),
         object : AccessibilityService.TakeScreenshotCallback {
           override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
             if (generation != captureGeneration.get()) {
@@ -627,7 +638,13 @@ object AiVisualScanner {
               return
             }
             mainHandler.removeCallbacks(frameWatchdog)
-            handleScreenshot(pkg, screenshot)
+            worker.execute {
+              if (generation != captureGeneration.get()) {
+                closeScreenshot(screenshot)
+                return@execute
+              }
+              handleScreenshot(pkg, screenshot)
+            }
           }
 
           override fun onFailure(errorCode: Int) {
@@ -998,6 +1015,21 @@ object AiVisualScanner {
         windowTileNames(ys.size),
         true
       )
+    }
+
+    // Media viewer mode: a wider viewport (left 4%, right 96%, top 14%, bottom 88%) with a
+    // single centred square tile instead of three overlapping squares.
+    if (mediaViewerMode) {
+      val mediaLeft = (screenWidth * 0.04f).toInt()
+      val mediaRight = (screenWidth * 0.96f).toInt()
+      val mediaTop = (screenHeight * 0.14f).toInt()
+      val mediaBottom = (screenHeight * 0.88f).toInt()
+      val mediaWidth = (mediaRight - mediaLeft).coerceAtLeast(1)
+      val mediaHeight = (mediaBottom - mediaTop).coerceAtLeast(1)
+      val side = minOf(mediaWidth, mediaHeight).coerceAtLeast(1)
+      val x = mediaLeft + (mediaWidth - side) / 2
+      val y = mediaTop + (mediaHeight - side) / 2
+      return TilePlan(listOf(Rect(x, y, x + side, y + side)), listOf("center"), false)
     }
 
     // The app's central media viewport: the status bar / header strip with its circular
