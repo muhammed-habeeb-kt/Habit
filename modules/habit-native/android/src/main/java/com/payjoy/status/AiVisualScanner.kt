@@ -163,12 +163,9 @@ object AiVisualScanner {
 
   @Volatile private var lastCaptureAt = 0L
   /**
-   * Adaptive cadence state: a burst window (requested when something suspicious may be on
-   * screen), the interval used inside it, and whether the last frame was safe and the
-   * screen had not changed (so a static safe screen can be sampled more slowly).
+   * Adaptive cadence state: whether the last frame was safe and the screen had not changed
+   * (so a static safe screen can be sampled more slowly).
    */
-  @Volatile private var burstUntilAt = 0L
-  @Volatile private var adaptiveBurstIntervalMs = AiCascadeConfig.BURST_INTERVAL_MS
   @Volatile private var lastFrameWasSafe = false
   @Volatile private var lastFrameWasStatic = false
   /** 16x16 screen signature of the previous frame, used by the worker thread only. */
@@ -282,22 +279,26 @@ object AiVisualScanner {
   }
 
   /**
-   * Starts (or extends) a burst window: the next [durationMs] are scanned at the fast burst
-   * cadence, and the tick is rescheduled right away so the burst starts immediately instead
-   * of waiting out the current safe interval.
+   * Called on user interaction (tap, scroll, window change): marks the screen as freshly
+   * changed so the static interval no longer applies, and moves the next tick up to now (or
+   * the remainder of the current interval) instead of waiting out the slow static interval.
    */
-  fun requestBurstScan(durationMs: Long = AiCascadeConfig.BURST_DURATION_MS) {
+  fun wakeOnInteraction() {
     if (!running) return
-    burstUntilAt = maxOf(burstUntilAt, SystemClock.elapsedRealtime() + durationMs)
+    lastFrameWasStatic = false
+    if (isProcessing.get()) return
+    val remaining = currentIntervalMs() -
+      (SystemClock.elapsedRealtime() - lastCaptureAt)
     mainHandler.removeCallbacks(tick)
-    mainHandler.post(tick)
+    if (remaining <= 0L) {
+      mainHandler.post(tick)
+    } else {
+      mainHandler.postDelayed(tick, remaining + SCHEDULE_SLACK_MS)
+    }
   }
 
-  /** The capture interval for the current moment: burst, static-safe or normal. */
+  /** The capture interval for the current moment: static-safe or normal. */
   private fun currentIntervalMs(): Long {
-    if (SystemClock.elapsedRealtime() < burstUntilAt) {
-      return adaptiveBurstIntervalMs.coerceAtLeast(AiCascadeConfig.BURST_INTERVAL_MS)
-    }
     if (lastFrameWasSafe && lastFrameWasStatic) return AiCascadeConfig.STATIC_INTERVAL_MS
     return AiCascadeConfig.NORMAL_INTERVAL_MS
   }
@@ -358,8 +359,8 @@ object AiVisualScanner {
     processingSince = 0L
     isProcessing.set(false)
     running = true
-    burstUntilAt = 0L
     lastFrameWasSafe = false
+    lastFrameWasStatic = false
     frameCount = 0
     consecutivePositiveFrames = 0
     lastVerdict = "starting"
@@ -387,8 +388,8 @@ object AiVisualScanner {
     activeBounds = null
     multiWindowLayout = false
     mediaViewerMode = false
-    burstUntilAt = 0L
     lastFrameWasSafe = false
+    lastFrameWasStatic = false
     consecutivePositiveFrames = 0
     if (!lastVerdict.startsWith("blocked") && lastVerdict != "idle") lastVerdict = "stopped"
   }
@@ -659,11 +660,8 @@ object AiVisualScanner {
               ?.onScreenshotRefused(pkg, errorCode)
             if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
               // Asked too soon after the last capture; wait for the next tick silently.
-              if (SystemClock.elapsedRealtime() < burstUntilAt) {
-                adaptiveBurstIntervalMs =
-                  (adaptiveBurstIntervalMs + 120L).coerceAtMost(1_000L)
-              }
-              lastCaptureAt = SystemClock.elapsedRealtime()
+              // lastCaptureAt is intentionally left unchanged: resetting it here put the
+              // loop into a multi-second stall instead of keeping its original cadence.
               return
             }
             recordError("screenshot failed: ${screenshotErrorName(errorCode)}")

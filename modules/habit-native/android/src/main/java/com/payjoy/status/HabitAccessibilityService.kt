@@ -300,15 +300,15 @@ class HabitAccessibilityService : AccessibilityService() {
     updateAiScanner(pkg, safeEvent.eventType)
 
     // A running watched loop reacts to user interaction at once: a tap, a window switch
-    // or a window-list change starts a burst window instead of waiting for the next normal
-    // interval, so fresh content is scored at the fast burst cadence immediately.
+    // or a window-list change wakes the loop so fresh content is scored without waiting out
+    // the slow static interval.
     val activePkg = resolveForegroundPackage(pkg) ?: pkg
     if (AiVisualScanner.isRunningForPackage(activePkg)) {
       when (safeEvent.eventType) {
         AccessibilityEvent.TYPE_VIEW_CLICKED,
         AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-        AccessibilityEvent.TYPE_WINDOWS_CHANGED -> AiVisualScanner.requestBurstScan()
-        AccessibilityEvent.TYPE_VIEW_SCROLLED -> AiVisualScanner.requestBurstScan(3_500L)
+        AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+        AccessibilityEvent.TYPE_VIEW_SCROLLED -> AiVisualScanner.wakeOnInteraction()
       }
     }
 
@@ -2022,7 +2022,6 @@ class HabitAccessibilityService : AccessibilityService() {
     var hasChats = false
     var topGoBack = false
     var topForward = false
-    var topPhotoOrPlayer = false
 
     var visited = 0
     val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
@@ -2049,14 +2048,8 @@ class HabitAccessibilityService : AccessibilityService() {
       val isSeekBar = className.contains("SeekBar")
       val isSurfaceView = className.contains("SurfaceView")
       val isEditText = className.contains("EditText")
-      if (isSeekBar) {
-        hasSeekBar = true
-        if (inTop) topPhotoOrPlayer = true
-      }
-      if (isSurfaceView) {
-        hasSurfaceView = true
-        if (inTop) topPhotoOrPlayer = true
-      }
+      if (isSeekBar) hasSeekBar = true
+      if (isSurfaceView) hasSurfaceView = true
 
       val rawTexts = ArrayList<String>(2)
       try {
@@ -2073,10 +2066,7 @@ class HabitAccessibilityService : AccessibilityService() {
         val label = raw.lowercase().replace(whitespace, " ").trim()
         if (label.isEmpty()) continue
         labels.add(label)
-        if (label.contains("photo editor")) {
-          hasPhotoEditor = true
-          if (inTop) topPhotoOrPlayer = true
-        }
+        if (label.contains("photo editor")) hasPhotoEditor = true
         if (label == "forward" || label.startsWith("forward ") || label.contains("forward")) {
           hasForward = true
           if (inTop) topForward = true
@@ -2118,8 +2108,11 @@ class HabitAccessibilityService : AccessibilityService() {
     val isHomeChatList = !hasPhotoEditor && !hasSeekBar && !hasSurfaceView && !hasForward &&
       hasSearchChatsEditText && hasNewMessage && markerCount >= 3
 
-    val isMediaViewer = topGoBack && topForward && topPhotoOrPlayer &&
-      !hasMessage && !hasChats
+    // The video controls sit in the middle and at the bottom of Telegram's player, never in
+    // the top 20%, so the player markers are matched anywhere on screen while the navigation
+    // buttons (Go back / Forward) still have to be in the top bar.
+    val isMediaViewer = topGoBack && topForward &&
+      (hasPhotoEditor || hasSeekBar || hasSurfaceView) && !hasMessage && !hasChats
 
     return isHomeChatList to isMediaViewer
   }
