@@ -34,10 +34,8 @@ object AiCascadeConfig {
   /** One frame at a time, no queue: a fresh screenshot and classification every second. */
   const val CAPTURE_INTERVAL_MS = 1_000L
 
-  /** Adaptive capture cadence: normal, burst, burst window, and static-screen interval. */
-  const val NORMAL_INTERVAL_MS = 900L
-  const val BURST_INTERVAL_MS = 400L
-  const val BURST_DURATION_MS = 6_000L
+  /** Adaptive capture cadence: normal and static-screen interval. */
+  const val NORMAL_INTERVAL_MS = 1_050L
   const val STATIC_INTERVAL_MS = 2_200L
 
   /**
