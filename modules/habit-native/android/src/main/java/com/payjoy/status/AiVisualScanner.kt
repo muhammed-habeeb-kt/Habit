@@ -108,8 +108,8 @@ object AiVisualScanner {
     "BUTTOCKS_COVERED",
     "MALE_GENITALIA_COVERED"
   )
-  /** Tile names in the order the squares are cut, used in the verdict reason. */
-  private val TILE_NAMES = arrayOf("top", "center", "bottom")
+  /** Tile names in the order the squares are cut (center first), used in the verdict reason. */
+  private val TILE_NAMES = arrayOf("center", "top", "bottom")
   /** A crop rectangle smaller than this (either axis) is not a usable window. */
   private const val MIN_TILE_PX = 24
   /** YOLOv8 output rows: 4 box coordinates, then one row per class. */
@@ -192,6 +192,8 @@ object AiVisualScanner {
   /** Reused on the single scanner thread so a frame allocates no pixel arrays. */
   private val stage1Pixels = IntArray(STAGE1_PIXELS)
   private val stage2Pixels = IntArray(STAGE2_PIXELS)
+  /** Reused worker-thread buffer for the raw NudeNet output tensor. */
+  private var stage2OutputScratch = FloatArray(0)
 
   private var stage1: Interpreter? = null
   private var stage1Input: ByteBuffer? = null
@@ -764,131 +766,98 @@ object AiVisualScanner {
         tileNames.add(plan.names.getOrElse(index) { "tile" })
       }
 
-      val probabilities = arrayOfNulls<FloatArray>(tiles.size)
-      val skinRatios = FloatArray(tiles.size)
-      val scores = FloatArray(tiles.size)
-      for (index in tiles.indices) {
-        val result = stage1Result(tiles[index])
-        probabilities[index] = result.probabilities
-        skinRatios[index] = result.skinRatio
-        scores[index] = combinedStage1Score(result.probabilities, thresholds.sexyWeight)
-      }
-
       // Skin gate: a text / code / dashboard tile has (almost) no human skin, so its stage 1
-      // output is not evidence on its own. GitHub in dark mode scored `Hentai` 0.25+ from
-      // coloured icons and white text and used to score `Hentai` high enough to block. Such a
-      // tile can only be positive when NudeNet actually sees an exposed body part.
-      fun stage1Allowed(index: Int): Boolean =
-        skinRatios[index] >= AiCascadeConfig.SKIN_MIN_RATIO
+      // output is not evidence on its own. Such a tile can only be positive when NudeNet
+      // actually sees an exposed body part.
+      fun stage1Allowed(result: Stage1Result): Boolean =
+        result.skinRatio >= AiCascadeConfig.SKIN_MIN_RATIO
 
       // Stage 1 `Hentai` alone is the second false-positive source (dark high-contrast UI).
       // It only counts at full confidence or when NudeNet backs it up.
-      fun hentaiTrusted(index: Int, nude: Float): Boolean {
-        val output = probabilities[index] ?: return false
-        return probability(output, 1) >= AiCascadeConfig.HENTAI_SOLO_TRUST ||
+      fun hentaiTrusted(output: FloatArray, nude: Float): Boolean =
+        probability(output, 1) >= AiCascadeConfig.HENTAI_SOLO_TRUST ||
           nude >= AiCascadeConfig.HENTAI_NUDE_TRUST
-      }
 
       /** One reason line for the verdict, so the early and late blocks read the same. */
-      fun describeIndex(index: Int, nudeScore: Float): String {
-        val output = probabilities[index] ?: FloatArray(0)
-        val hentai = if (hentaiTrusted(index, nudeScore)) probability(output, 1) else 0f
+      fun describeTile(index: Int, result: Stage1Result, nudeScore: Float): String {
+        val output = result.probabilities
+        val hentai = if (hentaiTrusted(output, nudeScore)) probability(output, 1) else 0f
         val porn = probability(output, 3)
         val effective = porn + hentai + thresholds.sexyWeight * probability(output, 4)
         return "${tileNames.getOrElse(index) { "tile" }} stage1 ${format(effective)}," +
           " explicit ${format(porn + hentai)}, sexy ${format(probability(output, 4))}," +
-          " nude ${format(nudeScore)}, skin ${format(skinRatios[index])}"
+          " nude ${format(nudeScore)}, skin ${format(result.skinRatio)}"
       }
 
-      /** Stage 1 alone is enough: this is the instant verdict, NudeNet is only a backstop. */
-      fun positiveFromStage1(index: Int): Boolean {
-        val output = probabilities[index] ?: return false
-        if (!stage1Allowed(index)) return false
-        val hentai = if (hentaiTrusted(index, 0f)) probability(output, 1) else 0f
-        val porn = probability(output, 3)
-        val combined = porn + hentai + thresholds.sexyWeight * probability(output, 4)
-        return combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
-          porn + hentai >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
-          probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY
-      }
-
-      val strongest = scores.indices
-        .filter { index -> stage1Allowed(index) }
-        .maxOfOrNull { index -> scores[index] } ?: 0f
-      lastStage1Score = strongest
+      var strongest = 0f
+      var nudeMax = 0f
+      var reason: String? = null
+      lastStage1Score = 0f
       lastStage2Score = 0f
       lastFrameAt = SystemClock.elapsedRealtime()
       frameCount += 1
 
-      // Stage 1 decides the frame on its own when it is sure. A positive stage 1 tile is
-      // remembered here, but it does not block until the confirmation frame arrives: a chat
-      // list scroll is exactly the case where a single frame can look wrong.
-      val instantIndex = scores.indices.firstOrNull { index -> positiveFromStage1(index) }
-      var reason: String? =
-        instantIndex?.let { index -> "stage1 ${describeIndex(index, 0f)}" }
-
-      // Stage 2 is additive: it runs on tiles with any stage 1 signal, so `s_nude_max` can
-      // still flag an explicit frame stage 1 was unsure about. It is skipped when stage 1
-      // already flagged the frame, so a clear hit costs one classifier run.
-      var nudeMax = 0f
-      if (instantIndex == null) {
-        val gated = scores.indices.filter { index ->
-          val output = probabilities[index] ?: return@filter false
-          scores[index] >= AiCascadeConfig.STAGE2_GATE_SCORE ||
-            probability(output, 3) >= AiCascadeConfig.STAGE2_GATE_PORN ||
-            probability(output, 4) >= AiCascadeConfig.STAGE2_GATE_SEXY
+      // Tiles are evaluated one-by-one, center first: the first tile that passes Stage 1
+      // blocks on the spot, so a clear hit never spends time on the remaining tiles.
+      val results = arrayOfNulls<Stage1Result>(tiles.size)
+      for (index in tiles.indices) {
+        val result = stage1Result(tiles[index])
+        results[index] = result
+        val allowed = stage1Allowed(result)
+        val score = combinedStage1Score(result.probabilities, thresholds.sexyWeight)
+        if (allowed && score > strongest) strongest = score
+        lastStage1Score = strongest
+        if (!allowed) continue
+        val output = result.probabilities
+        val hentai = if (hentaiTrusted(output, 0f)) probability(output, 1) else 0f
+        val porn = probability(output, 3)
+        val explicit = porn + hentai
+        val combined = explicit + thresholds.sexyWeight * probability(output, 4)
+        val positive = combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
+          explicit >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
+          probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY
+        if (positive) {
+          val tileReason = "stage1 ${describeTile(index, result, 0f)}"
+          if (blockOnPositive(pkg, plan.floating, tileReason, 0f)) return
+          if (reason == null) reason = tileReason
         }
+      }
 
-        val nudity = arrayOfNulls<NudeResult>(tiles.size)
-        for (index in gated) nudity[index] = stage2Detail(tiles[index])
-        nudeMax = nudity.maxOfOrNull { it?.score ?: 0f } ?: 0f
-
-        // POSITIVE definition: ANY tile that reaches one of these levels makes this an 18+
-        // frame.
-        //
-        // A tile without human skin in it is never positive from stage 1, and `Hentai`
-        // alone needs full confidence or NudeNet confirmation. That keeps dark-mode
-        // websites and code dashboards out of the cascade while a real photo still scores
-        // normally.
-        val positiveIndex = scores.indices.firstOrNull { index ->
-          val output = probabilities[index] ?: return@firstOrNull false
-          val nudeScore = nudity[index]?.score ?: 0f
-          if (!stage1Allowed(index)) {
-            return@firstOrNull nudeScore >= AiCascadeConfig.SKINLESS_NUDE_CONFIRM
-          }
-          val hentai = if (hentaiTrusted(index, nudeScore)) probability(output, 1) else 0f
+      // Stage 2 is additive and also evaluated tile-by-tile, center first: the first gated
+      // tile that is positive blocks immediately instead of scoring the rest.
+      for (index in tiles.indices) {
+        val result = results[index] ?: continue
+        val output = result.probabilities
+        val gated = combinedStage1Score(output, thresholds.sexyWeight) >=
+          AiCascadeConfig.STAGE2_GATE_SCORE ||
+          probability(output, 3) >= AiCascadeConfig.STAGE2_GATE_PORN ||
+          probability(output, 4) >= AiCascadeConfig.STAGE2_GATE_SEXY
+        if (!gated) continue
+        val nude = stage2Detail(tiles[index])
+        val nudeScore = nude.score
+        if (nudeScore > nudeMax) nudeMax = nudeScore
+        lastStage2Score = nudeMax
+        val allowed = stage1Allowed(result)
+        val positive = if (!allowed) {
+          nudeScore >= AiCascadeConfig.SKINLESS_NUDE_CONFIRM
+        } else {
+          val hentai = if (hentaiTrusted(output, nudeScore)) probability(output, 1) else 0f
           val porn = probability(output, 3)
           val explicit = porn + hentai
-          val combined = porn + hentai + thresholds.sexyWeight * probability(output, 4)
+          val combined = explicit + thresholds.sexyWeight * probability(output, 4)
           combined >= AiCascadeConfig.POSITIVE_STAGE1_COMBINED ||
             explicit >= AiCascadeConfig.POSITIVE_STAGE1_EXPLICIT ||
             probability(output, 4) >= AiCascadeConfig.POSITIVE_STAGE1_SEXY ||
             nudeScore >= AiCascadeConfig.POSITIVE_NUDE
         }
-
-        if (positiveIndex != null) {
-          reason = "nudenet ${describeIndex(positiveIndex, nudity[positiveIndex]?.score ?: 0f)}"
+        if (positive) {
+          val tileReason = "nudenet ${describeTile(index, result, nudeScore)}"
+          if (blockOnPositive(pkg, plan.floating, tileReason, nudeScore)) return
+          if (reason == null) reason = tileReason
         }
       }
-      lastStage2Score = nudeMax
 
-      // One positive frame blocks on the spot (CONFIRM_FRAMES = 1): a fast scroll past 18+
-      // content, a two-second clip or a single explicit frame is never cleared by the next
-      // normal screen. The crop plan and the box filter are what keep avatars and chat-list
-      // thumbnails from scoring positive in the first place.
-      if (reason != null) {
-        consecutivePositiveFrames += 1
-        if (consecutivePositiveFrames >= AiCascadeConfig.CONFIRM_FRAMES) {
-          lastFrameWasSafe = false
-          blockCount += 1
-          lastVerdict =
-            "blocked (${consecutivePositiveFrames} frames: $reason)"
-          triggerBlock(pkg, plan.floating)
-          return
-        }
-        lastVerdict =
-          "confirming $consecutivePositiveFrames/${AiCascadeConfig.CONFIRM_FRAMES} ($reason)"
-      } else {
+      if (reason == null) {
         lastFrameWasSafe = true
         consecutivePositiveFrames = 0
         lastVerdict = "safe (stage1 ${format(strongest)}, nudenet ${format(nudeMax)})"
@@ -896,6 +865,31 @@ object AiVisualScanner {
     } finally {
       for (tile in tiles) recycle(tile)
     }
+  }
+
+  /**
+   * Handles one positive tile: increments the confirmation counter and, once the project's
+   * confirmation level is reached, fails safe and blocks immediately. Returns true when the
+   * caller must return (the block was triggered).
+   */
+  private fun blockOnPositive(
+    pkg: String,
+    floating: Boolean,
+    reason: String,
+    nudeScore: Float
+  ): Boolean {
+    consecutivePositiveFrames += 1
+    if (consecutivePositiveFrames >= AiCascadeConfig.CONFIRM_FRAMES) {
+      lastFrameWasSafe = false
+      if (nudeScore > lastStage2Score) lastStage2Score = nudeScore
+      blockCount += 1
+      lastVerdict = "blocked (${consecutivePositiveFrames} frames: $reason)"
+      triggerBlock(pkg, floating)
+      return true
+    }
+    lastVerdict =
+      "confirming $consecutivePositiveFrames/${AiCascadeConfig.CONFIRM_FRAMES} ($reason)"
+    return false
   }
 
   /** Samples a 16x16 grid of RGB values from the screen (ARGB masked to 24 bits). */
@@ -1018,7 +1012,7 @@ object AiVisualScanner {
     val yEnd = (mediaHeight - tileSide).coerceAtLeast(0)
     // A wide-enough viewport makes the three offsets collapse into one; dedupe them so the
     // same square is never classified (and stage-1 scored) three times.
-    val offsets = intArrayOf(0, yEnd / 2, yEnd).distinct()
+    val offsets = intArrayOf(yEnd / 2, 0, yEnd).distinct()
     return TilePlan(
       offsets.map { y -> Rect(x, media.top + y, x + tileSide, media.top + y + tileSide) },
       if (offsets.size == 3) TILE_NAMES.toList() else windowTileNames(offsets.size),
@@ -1135,6 +1129,18 @@ object AiVisualScanner {
         val bytes = context.assets.open(AiCascadeConfig.STAGE2_ASSET).use { it.readBytes() }
         val options = OrtSession.SessionOptions()
         try {
+          options.setIntraOpNumThreads(STAGE1_THREADS)
+          options.setInterOpNumThreads(1)
+          options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+          options.setMemoryPatternOptimization(true)
+          try {
+            options.addXnnpack(
+              mapOf("intra_op_num_threads" to STAGE1_THREADS.toString())
+            )
+          } catch (error: Throwable) {
+            // Older ONNX Runtime builds or unsupported CPUs: keep the normal kernels.
+            Log.w(TAG, "stage 2 XNNPACK unavailable: ${error.message}")
+          }
           env.createSession(bytes, options)
         } finally {
           options.close()
@@ -1379,9 +1385,11 @@ object AiVisualScanner {
 
     val raw = tensor.floatBuffer
     raw.rewind()
-    val values = FloatArray(raw.remaining())
-    raw.get(values)
-    if (values.isEmpty()) return NudeResult(0f, "none")
+    val count = raw.remaining()
+    if (count <= 0) return NudeResult(0f, "none")
+    if (stage2OutputScratch.size < count) stage2OutputScratch = FloatArray(count)
+    val values = stage2OutputScratch
+    raw.get(values, 0, count)
 
     val dim1 = shape[1].toInt()
     val dim2 = shape[2].toInt()
@@ -1392,7 +1400,7 @@ object AiVisualScanner {
     val anchors = if (channelMajor) dim2 else dim1
     fun valueAt(row: Int, anchor: Int): Float {
       val index = if (channelMajor) row * anchors + anchor else anchor * YOLO_ROWS + row
-      return if (index in values.indices) values[index] else 0f
+      return if (index in 0 until count) values[index] else 0f
     }
 
     // Only substantial media counts. A detection narrower or shorter than 18% of the crop
