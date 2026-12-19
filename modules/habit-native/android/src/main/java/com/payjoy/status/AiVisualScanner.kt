@@ -17,7 +17,6 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
-import androidx.core.content.ContextCompat
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -151,6 +150,8 @@ object AiVisualScanner {
   }
 
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val captureCallbackExecutor: ExecutorService =
+    Executors.newSingleThreadExecutor { Thread(it, "habit-ai-cap").apply { isDaemon = true } }
   @Volatile private var worker: ExecutorService = newWorker()
 
   private fun newWorker(): ExecutorService = Executors.newSingleThreadExecutor { runnable ->
@@ -357,15 +358,14 @@ object AiVisualScanner {
    * the remainder of the current interval) instead of waiting out the slow static interval.
    */
   fun wakeOnInteraction() {
-    if (!running) return
-    lastFrameWasStatic = false
-    if (isProcessing.get()) {
-      val since = processingSince
-      if (since != 0L && SystemClock.elapsedRealtime() - since > 4_000L) {
-        abandonFrame("stale lock recovered")
-      }
+    if (isProcessing.get() && processingSince != 0L &&
+      SystemClock.elapsedRealtime() - processingSince > 4_000L
+    ) {
+      abandonFrame("stale lock recovered")
       return
     }
+    if (!running || !lastFrameWasStatic) return
+    lastFrameWasStatic = false
     val remaining = currentIntervalMs() -
       (SystemClock.elapsedRealtime() - lastCaptureAt)
     mainHandler.removeCallbacks(tick)
@@ -746,7 +746,7 @@ object AiVisualScanner {
     try {
       service.takeScreenshot(
         Display.DEFAULT_DISPLAY,
-        ContextCompat.getMainExecutor(service),
+        captureCallbackExecutor,
         object : AccessibilityService.TakeScreenshotCallback {
           override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
             if (generation != captureGeneration.get()) {
