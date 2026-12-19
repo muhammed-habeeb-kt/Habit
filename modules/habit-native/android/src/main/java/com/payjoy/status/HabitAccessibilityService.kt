@@ -433,6 +433,27 @@ class HabitAccessibilityService : AccessibilityService() {
       // An explicit app switch is the ONLY thing that may stop a healthy loop.
       val appSwitch = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
 
+      // The Phone Home Screen / MIUI App Drawer is on top: a backgrounded app window behind
+      // it (often still present in `service.windows`) must never keep the scanner alive.
+      // Only a real PiP / floating watched window above Home keeps the loop running.
+      val activeRootPackage = try {
+        rootInActiveWindow?.packageName?.toString()
+      } catch (error: Throwable) {
+        null
+      }
+      val home = homePackage()
+      if (
+        activeRootPackage != null &&
+        activeRootPackage == home &&
+        !hasSplitScreenDivider()
+      ) {
+        val aiNow = HabitStore.aiSettings(this)
+        if (!hasFloatingWatchedWindowAboveHome(aiNow)) {
+          AiVisualScanner.stop()
+          return
+        }
+      }
+
       // Telegram: the home chat list is all avatars and must never be scanned, while a media
       // viewer gets the wider single-tile crop.
       if (pkg == "org.telegram.messenger") {
@@ -2023,10 +2044,58 @@ class HabitAccessibilityService : AccessibilityService() {
       null
     }
     if (rootPackage != "org.telegram.messenger") return false to false
+    val rootNode = root
+
+    // Native findAccessibilityNodeInfosByText searches the whole subtree, so a chat list with
+    // hundreds of expanded chats can never push "Search Chats" / "New Message" / the bottom
+    // tabs out of a bounded walk and get wrongly classified as a media viewer.
+    fun findByText(text: String): List<AccessibilityNodeInfo> = try {
+      rootNode.findAccessibilityNodeInfosByText(text) ?: emptyList()
+    } catch (error: Throwable) {
+      emptyList()
+    }
+
+    val whitespace = Regex("\\s+")
+    fun normalizedLabels(node: AccessibilityNodeInfo): List<String> {
+      val rawTexts = ArrayList<String>(2)
+      try {
+        node.text?.toString()?.let { rawTexts.add(it) }
+      } catch (error: Throwable) {
+        // ignore
+      }
+      try {
+        node.contentDescription?.toString()?.let { rawTexts.add(it) }
+      } catch (error: Throwable) {
+        // ignore
+      }
+      val labels = ArrayList<String>(rawTexts.size)
+      for (raw in rawTexts) {
+        val label = raw.lowercase().replace(whitespace, " ").trim()
+        if (label.isNotEmpty()) labels.add(label)
+      }
+      return labels
+    }
+
+    val searchChatsNodes = findByText("Search Chats")
+    val hasSearchChatsEditText = searchChatsNodes.any { node ->
+      val className = try {
+        node.className?.toString() ?: ""
+      } catch (error: Throwable) {
+        ""
+      }
+      className.contains("EditText") &&
+        normalizedLabels(node).any { label -> label.contains("search chats") }
+    }
+    val hasNewMessage = findByText("New Message").isNotEmpty()
+    val markerNames = arrayOf("Chats", "Contacts", "Settings", "Profile")
+    var markerCount = 0
+    for (marker in markerNames) {
+      if (findByText(marker).isNotEmpty()) markerCount += 1
+    }
 
     val rootBounds = Rect()
     try {
-      root.getBoundsInScreen(rootBounds)
+      rootNode.getBoundsInScreen(rootBounds)
     } catch (error: Throwable) {
       rootBounds.set(0, 0, 0, 0)
     }
@@ -2036,24 +2105,20 @@ class HabitAccessibilityService : AccessibilityService() {
     }
     val topLimit = rootBounds.top + (rootBounds.height() * 0.2f).toInt()
 
-    val whitespace = Regex("\\s+")
-    val labels = ArrayList<String>(140)
     var hasPhotoEditor = false
     var hasSeekBar = false
     var hasSurfaceView = false
     var hasForward = false
-    var hasSearchChatsEditText = false
-    var hasNewMessage = false
     var hasMessage = false
     var hasChats = false
     var topGoBack = false
     var topForward = false
 
     var visited = 0
-    val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
-    stack.add(root to 0)
-    while (stack.isNotEmpty() && visited < 140) {
-      val (node, depth) = stack.removeLast()
+    val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+    queue.add(rootNode to 0)
+    while (queue.isNotEmpty() && visited < 160) {
+      val (node, depth) = queue.removeFirst()
       if (depth > 13) continue
       visited += 1
 
@@ -2071,37 +2136,16 @@ class HabitAccessibilityService : AccessibilityService() {
         // stale node: treat its position as the top edge
       }
       val inTop = centerY <= topLimit
-      val isSeekBar = className.contains("SeekBar")
-      val isSurfaceView = className.contains("SurfaceView")
-      val isEditText = className.contains("EditText")
-      if (isSeekBar) hasSeekBar = true
-      if (isSurfaceView) hasSurfaceView = true
+      if (className.contains("SeekBar")) hasSeekBar = true
+      if (className.contains("SurfaceView")) hasSurfaceView = true
 
-      val rawTexts = ArrayList<String>(2)
-      try {
-        node.text?.toString()?.let { rawTexts.add(it) }
-      } catch (error: Throwable) {
-        // ignore
-      }
-      try {
-        node.contentDescription?.toString()?.let { rawTexts.add(it) }
-      } catch (error: Throwable) {
-        // ignore
-      }
-      for (raw in rawTexts) {
-        val label = raw.lowercase().replace(whitespace, " ").trim()
-        if (label.isEmpty()) continue
-        labels.add(label)
+      for (label in normalizedLabels(node)) {
         if (label.contains("photo editor")) hasPhotoEditor = true
-        if (label == "forward" || label.startsWith("forward ") || label.contains("forward")) {
+        if (label.contains("forward")) {
           hasForward = true
           if (inTop) topForward = true
         }
-        if (label.contains("go back")) {
-          if (inTop) topGoBack = true
-        }
-        if (isEditText && label.contains("search chats")) hasSearchChatsEditText = true
-        if (label.contains("new message")) hasNewMessage = true
+        if (label.contains("go back") && inTop) topGoBack = true
         if (label == "message" || label == "new message") hasMessage = true
         if (label == "chats" || label.contains("search chats")) hasChats = true
       }
@@ -2117,19 +2161,10 @@ class HabitAccessibilityService : AccessibilityService() {
           } catch (error: Throwable) {
             null
           }
-          if (child != null) stack.add(child to depth + 1)
+          if (child != null) queue.addLast(child to depth + 1)
         }
       }
     }
-
-    val homeMarkers = intArrayOf(0, 0, 0, 0)
-    val markerNames = arrayOf("chats", "contacts", "settings", "profile")
-    for (label in labels) {
-      for (index in markerNames.indices) {
-        if (label == markerNames[index]) homeMarkers[index] = 1
-      }
-    }
-    val markerCount = homeMarkers[0] + homeMarkers[1] + homeMarkers[2] + homeMarkers[3]
 
     val isHomeChatList = !hasPhotoEditor && !hasSeekBar && !hasSurfaceView && !hasForward &&
       hasSearchChatsEditText && hasNewMessage && markerCount >= 3
@@ -2151,6 +2186,78 @@ class HabitAccessibilityService : AccessibilityService() {
   )
 
   /**
+   * The top layer of a full-screen Home Screen / App Drawer (or Habit itself) when no
+   * split-screen divider is present. Any app window below that layer is backgrounded behind
+   * MIUI Home / App Drawer and must never be scanned, even though it stays in
+   * `service.windows`.
+   */
+  private fun homeTopFullScreenLayer(
+    windows: List<AccessibilityWindowInfo>,
+    displayWidth: Int,
+    displayHeight: Int,
+    home: String?
+  ): Int? {
+    var top: Int? = null
+    for (window in windows) {
+      if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (isTinyWindow(window)) continue
+      val bounds = Rect()
+      try {
+        window.getBoundsInScreen(bounds)
+      } catch (error: Throwable) {
+        continue
+      }
+      if (bounds.width() <= 0 || bounds.height() <= 0) continue
+      if (bounds.left < 0 || bounds.top < 0 || bounds.right > displayWidth || bounds.bottom > displayHeight) {
+        continue
+      }
+      if (bounds.width() < displayWidth || bounds.height() < displayHeight) continue
+      val owner = packageOfWindow(window) ?: continue
+      if (owner != home && owner != packageName) continue
+      val layer = try {
+        window.layer
+      } catch (error: Throwable) {
+        0
+      }
+      if (top == null || layer > top) top = layer
+    }
+    return top
+  }
+
+  /** True when a real PiP / freeform watched app or site floats above the Home Screen. */
+  private fun hasFloatingWatchedWindowAboveHome(ai: AiSettings): Boolean {
+    val windows = currentWindowList() ?: return false
+    val metrics = resources.displayMetrics
+    val displayWidth = metrics.widthPixels.coerceAtLeast(1)
+    val displayHeight = metrics.heightPixels.coerceAtLeast(1)
+    val homeTopLayer =
+      homeTopFullScreenLayer(windows, displayWidth, displayHeight, homePackage()) ?: return false
+    for (window in windows) {
+      val layer = try {
+        window.layer
+      } catch (error: Throwable) {
+        0
+      }
+      if (layer <= homeTopLayer) continue
+      if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+      if (!isFloatingWindow(window)) continue
+      val root = try {
+        window.root
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      val owner = packageOfWindow(window) ?: continue
+      if (owner == packageName || owner == SYSTEM_UI_PACKAGE) continue
+      if (owner in ai.monitoredAppPackages) return true
+      if (isBrowserPackage(owner)) {
+        val host = browserHostFor(root, owner) ?: currentBrowserHost(owner) ?: continue
+        if (AdultFilter.monitoredDomainFor(host, ai.monitoredDomains) != null) return true
+      }
+    }
+    return false
+  }
+
+  /**
    * The watched window on screen right now, or null when nothing watched is visible.
    *
    * On HyperOS (and stock Android) a monitored app or a watched site can sit in a freeform
@@ -2162,6 +2269,15 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun watchedWindow(ai: AiSettings): WatchedWindow? {
     val currentWindows = currentWindowList() ?: return null
+    val metrics = resources.displayMetrics
+    val displayWidth = metrics.widthPixels.coerceAtLeast(1)
+    val displayHeight = metrics.heightPixels.coerceAtLeast(1)
+    val split = hasSplitScreenDivider()
+    val homeTopLayer = if (!split) {
+      homeTopFullScreenLayer(currentWindows, displayWidth, displayHeight, homePackage())
+    } else {
+      null
+    }
 
     var largest: WatchedWindow? = null
     var largestArea = 0L
@@ -2170,6 +2286,31 @@ class HabitAccessibilityService : AccessibilityService() {
       // root and real bounds is visible, anything else is skipped.
       if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
       if (isTinyWindow(window)) continue
+      // A window below a full-screen Home Screen / App Drawer is backgrounded, not on screen.
+      if (homeTopLayer != null) {
+        val layer = try {
+          window.layer
+        } catch (error: Throwable) {
+          0
+        }
+        if (layer < homeTopLayer) continue
+      }
+      val windowBounds = Rect()
+      try {
+        window.getBoundsInScreen(windowBounds)
+      } catch (error: Throwable) {
+        continue
+      }
+      if (
+        windowBounds.width() <= 0 ||
+        windowBounds.height() <= 0 ||
+        windowBounds.left < 0 ||
+        windowBounds.top < 0 ||
+        windowBounds.right > displayWidth ||
+        windowBounds.bottom > displayHeight
+      ) {
+        continue
+      }
       val root = try {
         window.root
       } catch (error: Throwable) {
@@ -2238,12 +2379,7 @@ class HabitAccessibilityService : AccessibilityService() {
         continue
       }
 
-      val bounds = Rect()
-      try {
-        window.getBoundsInScreen(bounds)
-      } catch (error: Throwable) {
-        continue
-      }
+      val bounds = windowBounds
       if (bounds.width() < MIN_WATCHED_WINDOW_PX || bounds.height() < MIN_WATCHED_WINDOW_PX) {
         continue
       }
