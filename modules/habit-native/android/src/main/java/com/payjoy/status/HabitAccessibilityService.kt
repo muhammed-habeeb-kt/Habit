@@ -300,12 +300,20 @@ class HabitAccessibilityService : AccessibilityService() {
     // This runs before the browser page scan below on purpose: arming is asynchronous, and
     // if the instant adult blocker matches in this same event it blocks the page and stops
     // the cascade, so the browser verdict always wins over a late AI screenshot.
-    updateAiScanner(pkg, safeEvent.eventType)
+    val activePkg = resolveForegroundPackage(pkg) ?: pkg
+    // While a non-browser watched app is already being scanned, scroll and content-change
+    // bursts do not need a window/IPC walk through the router on every event: the 1 s
+    // refreshAiScanner ticker keeps it armed. Window switches, window-list changes and
+    // clicks still route normally.
+    val skipRouterBurst = !isBrowserPackage(pkg) && !isSettingsPackage(pkg) &&
+      AiVisualScanner.isRunningForPackage(activePkg) &&
+      (safeEvent.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+        safeEvent.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)
+    if (!skipRouterBurst) updateAiScanner(pkg, safeEvent.eventType)
 
     // A running watched loop reacts to user interaction at once: a tap, a window switch
     // or a window-list change wakes the loop so fresh content is scored without waiting out
     // the slow static interval.
-    val activePkg = resolveForegroundPackage(pkg) ?: pkg
     if (AiVisualScanner.isRunningForPackage(activePkg)) {
       when (safeEvent.eventType) {
         AccessibilityEvent.TYPE_VIEW_CLICKED,
