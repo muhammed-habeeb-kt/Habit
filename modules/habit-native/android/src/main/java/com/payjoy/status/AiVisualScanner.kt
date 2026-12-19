@@ -11,7 +11,7 @@ import android.graphics.Rect
 import android.hardware.HardwareBuffer
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
@@ -149,7 +149,8 @@ object AiVisualScanner {
     @Volatile var error: String? = null
   }
 
-  private val mainHandler = Handler(Looper.getMainLooper())
+  private val timerThread = HandlerThread("habit-ai-timer").apply { start() }
+  private val timerHandler = Handler(timerThread.looper)
   private val captureCallbackExecutor: ExecutorService =
     Executors.newSingleThreadExecutor { Thread(it, "habit-ai-cap").apply { isDaemon = true } }
   @Volatile private var worker: ExecutorService = newWorker()
@@ -261,7 +262,7 @@ object AiVisualScanner {
       if (since < interval) {
         // Android also refuses two screenshots inside one second, so this wait is the only
         // correct move; dropping the tick would blind the scanner for two seconds.
-        mainHandler.postDelayed(
+        timerHandler.postDelayed(
           this,
           interval - since + SCHEDULE_SLACK_MS
         )
@@ -278,7 +279,7 @@ object AiVisualScanner {
         isProcessing.get() -> FRAME_RETRY_MS
         else -> currentIntervalMs()
       }
-      mainHandler.postDelayed(this, delay)
+      timerHandler.postDelayed(this, delay)
     }
   }
 
@@ -328,10 +329,10 @@ object AiVisualScanner {
     isProcessing.set(false)
     if (running) {
       // Put the loop back on the 1 s rhythm now instead of waiting for a stale callback.
-      mainHandler.removeCallbacks(tick)
+      timerHandler.removeCallbacks(tick)
       val wait = (currentIntervalMs() -
         (SystemClock.elapsedRealtime() - lastCaptureAt)).coerceAtLeast(0L)
-      mainHandler.postDelayed(tick, wait)
+      timerHandler.postDelayed(tick, wait)
     }
     if (abandonContext != null) {
       val capMs = if (frame != null) {
@@ -368,11 +369,11 @@ object AiVisualScanner {
     lastFrameWasStatic = false
     val remaining = currentIntervalMs() -
       (SystemClock.elapsedRealtime() - lastCaptureAt)
-    mainHandler.removeCallbacks(tick)
+    timerHandler.removeCallbacks(tick)
     if (remaining <= 0L) {
-      mainHandler.post(tick)
+      timerHandler.post(tick)
     } else {
-      mainHandler.postDelayed(tick, remaining + SCHEDULE_SLACK_MS)
+      timerHandler.postDelayed(tick, remaining + SCHEDULE_SLACK_MS)
     }
   }
 
@@ -436,7 +437,7 @@ object AiVisualScanner {
     appLabel = domain?.uppercase() ?: appLabelFor(service.applicationContext, packageName)
     // A frame from an earlier loop (or one the watchdog abandoned) must never block the
     // first capture of this one: its callback is stale, so it is invalidated here.
-    mainHandler.removeCallbacks(frameWatchdog)
+    timerHandler.removeCallbacks(frameWatchdog)
     captureGeneration.incrementAndGet()
     processingSince = 0L
     isProcessing.set(false)
@@ -453,8 +454,8 @@ object AiVisualScanner {
       mediaViewer = mediaViewerMode,
       verdict = lastVerdict
     )
-    mainHandler.removeCallbacks(tick)
-    mainHandler.post(tick)
+    timerHandler.removeCallbacks(tick)
+    timerHandler.post(tick)
   }
 
   fun setMediaViewerMode(enabled: Boolean) {
@@ -469,8 +470,8 @@ object AiVisualScanner {
     val stopStatic = lastFrameWasStatic
     val stopContext = activeService?.applicationContext ?: diagContext
     running = false
-    mainHandler.removeCallbacks(tick)
-    mainHandler.removeCallbacks(frameWatchdog)
+    timerHandler.removeCallbacks(tick)
+    timerHandler.removeCallbacks(frameWatchdog)
     // Any callback still in flight belongs to a frame nobody wants any more, and its
     // generation guard means it will never release this lock itself.
     captureGeneration.incrementAndGet()
@@ -740,8 +741,8 @@ object AiVisualScanner {
     val generation = captureGeneration.incrementAndGet()
     val timing = FrameDiag(generation = generation, gapMs = gapMs, captureStartAt = now)
     activeFrame = timing
-    mainHandler.removeCallbacks(frameWatchdog)
-    mainHandler.postDelayed(frameWatchdog, FRAME_TIMEOUT_MS)
+    timerHandler.removeCallbacks(frameWatchdog)
+    timerHandler.postDelayed(frameWatchdog, FRAME_TIMEOUT_MS)
 
     try {
       service.takeScreenshot(
@@ -756,8 +757,8 @@ object AiVisualScanner {
             }
             inWorker = true
             processingSince = SystemClock.elapsedRealtime()
-            mainHandler.removeCallbacks(frameWatchdog)
-            mainHandler.postDelayed(frameWatchdog, WORKER_TIMEOUT_MS)
+            timerHandler.removeCallbacks(frameWatchdog)
+            timerHandler.postDelayed(frameWatchdog, WORKER_TIMEOUT_MS)
             worker.execute {
               if (generation != captureGeneration.get()) {
                 closeScreenshot(screenshot)
@@ -769,7 +770,7 @@ object AiVisualScanner {
 
           override fun onFailure(errorCode: Int) {
             if (generation != captureGeneration.get()) return
-            mainHandler.removeCallbacks(frameWatchdog)
+            timerHandler.removeCallbacks(frameWatchdog)
             processingSince = 0L
             isProcessing.set(false)
             activeFrame = null
@@ -802,7 +803,7 @@ object AiVisualScanner {
         }
       )
     } catch (error: Throwable) {
-      mainHandler.removeCallbacks(frameWatchdog)
+      timerHandler.removeCallbacks(frameWatchdog)
       if (generation == captureGeneration.get()) {
         processingSince = 0L
         isProcessing.set(false)
@@ -919,10 +920,20 @@ object AiVisualScanner {
       // current generation may release the lock or cancel the watchdog: a late frame whose
       // worker was abandoned must never clear the next capture's lock.
       if (timing.generation == captureGeneration.get()) {
-        mainHandler.removeCallbacks(frameWatchdog)
+        timerHandler.removeCallbacks(frameWatchdog)
         inWorker = false
         processingSince = 0L
         isProcessing.set(false)
+        if (running && !lastFrameWasStatic) {
+          val remaining = currentIntervalMs() -
+            (SystemClock.elapsedRealtime() - lastCaptureAt)
+          timerHandler.removeCallbacks(tick)
+          if (remaining <= 0L) {
+            timerHandler.post(tick)
+          } else {
+            timerHandler.postDelayed(tick, remaining + SCHEDULE_SLACK_MS)
+          }
+        }
       }
     }
   }
