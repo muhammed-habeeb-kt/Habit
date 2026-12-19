@@ -75,6 +75,9 @@ object AiVisualScanner {
    * for longer than one capture interval.
    */
   private const val FRAME_TIMEOUT_MS = 1_200L
+  /** The worker may take longer than the screenshot timeout (model inference), but a hung
+   * worker thread must still be abandoned instead of freezing the whole scanner. */
+  private const val WORKER_TIMEOUT_MS = 3_500L
   /**
    * A tick can land a few milliseconds early (a rescheduled watchdog tick, a late capture
    * start). Instead of burning the whole tick — two blind seconds — the exact remainder of
@@ -148,7 +151,9 @@ object AiVisualScanner {
   }
 
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+  @Volatile private var worker: ExecutorService = newWorker()
+
+  private fun newWorker(): ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(runnable, "habit-ai-cascade").apply { isDaemon = true }
   }
 
@@ -156,6 +161,9 @@ object AiVisualScanner {
   private val isProcessing = AtomicBoolean(false)
   /** When the in-flight capture started, so the 800 ms watchdog can judge it. */
   @Volatile private var processingSince = 0L
+  /** True once onSuccess handed the frame to the worker, so the watchdog uses the longer
+   * worker timeout while inference runs. */
+  @Volatile private var inWorker = false
   /**
    * Bumped for every capture and for every frame that is abandoned (the 800 ms watchdog
    * fired, or the loop stopped). A callback with a stale generation releases its buffer and
@@ -283,8 +291,12 @@ object AiVisualScanner {
       if (!isProcessing.get()) return
       val startedAt = processingSince
       if (startedAt == 0L) return
-      if (SystemClock.elapsedRealtime() - startedAt < FRAME_TIMEOUT_MS) return
-      abandonFrame("screenshot callback timed out after ${FRAME_TIMEOUT_MS} ms; retrying")
+      val timeout = if (inWorker) WORKER_TIMEOUT_MS else FRAME_TIMEOUT_MS
+      if (SystemClock.elapsedRealtime() - startedAt < timeout) return
+      abandonFrame(
+        if (inWorker) "worker timed out after ${WORKER_TIMEOUT_MS} ms; retrying"
+        else "screenshot callback timed out after ${FRAME_TIMEOUT_MS} ms; retrying"
+      )
     }
   }
 
@@ -300,6 +312,17 @@ object AiVisualScanner {
     val abandonContext = activeService?.applicationContext ?: diagContext
     activeFrame = null
     captureGeneration.incrementAndGet()
+    val replaceWorker = inWorker
+    inWorker = false
+    if (replaceWorker) {
+      // The old worker thread is hung inside inference: never call close() on its models
+      // (that would block on the hung thread), just drop references so the fresh worker
+      // loads clean models.
+      worker = newWorker()
+      modelsReady = false
+      stage1 = null
+      stage2 = null
+    }
     processingSince = 0L
     isProcessing.set(false)
     if (running) {
@@ -336,7 +359,13 @@ object AiVisualScanner {
   fun wakeOnInteraction() {
     if (!running) return
     lastFrameWasStatic = false
-    if (isProcessing.get()) return
+    if (isProcessing.get()) {
+      val since = processingSince
+      if (since != 0L && SystemClock.elapsedRealtime() - since > 4_000L) {
+        abandonFrame("stale lock recovered")
+      }
+      return
+    }
     val remaining = currentIntervalMs() -
       (SystemClock.elapsedRealtime() - lastCaptureAt)
     mainHandler.removeCallbacks(tick)
@@ -445,6 +474,7 @@ object AiVisualScanner {
     // Any callback still in flight belongs to a frame nobody wants any more, and its
     // generation guard means it will never release this lock itself.
     captureGeneration.incrementAndGet()
+    inWorker = false
     processingSince = 0L
     isProcessing.set(false)
     activeFrame = null
@@ -724,7 +754,10 @@ object AiVisualScanner {
               closeScreenshot(screenshot)
               return
             }
+            inWorker = true
+            processingSince = SystemClock.elapsedRealtime()
             mainHandler.removeCallbacks(frameWatchdog)
+            mainHandler.postDelayed(frameWatchdog, WORKER_TIMEOUT_MS)
             worker.execute {
               if (generation != captureGeneration.get()) {
                 closeScreenshot(screenshot)
@@ -880,13 +913,17 @@ object AiVisualScanner {
           error = timing.error
         )
       }
-      // Unconditional: whatever happened above (a throw, a block that stopped the loop, a
-      // model error), this frame's pixels are gone and the in-flight guard must be free,
-      // otherwise the scanner would stay wedged on `isProcessing = true` and never capture
-      // again. A late callback for an abandoned frame never reaches here: onSuccess drops
-      // it by generation first.
-      processingSince = 0L
-      isProcessing.set(false)
+      // Whatever happened above (a throw, a block that stopped the loop, a model error),
+      // this frame's pixels are gone and the in-flight guard must be free, otherwise the
+      // scanner would stay wedged on `isProcessing = true` and never capture again. Only the
+      // current generation may release the lock or cancel the watchdog: a late frame whose
+      // worker was abandoned must never clear the next capture's lock.
+      if (timing.generation == captureGeneration.get()) {
+        mainHandler.removeCallbacks(frameWatchdog)
+        inWorker = false
+        processingSince = 0L
+        isProcessing.set(false)
+      }
     }
   }
 
