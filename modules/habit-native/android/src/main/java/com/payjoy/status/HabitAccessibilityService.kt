@@ -2086,7 +2086,6 @@ class HabitAccessibilityService : AccessibilityService() {
       className.contains("EditText") &&
         normalizedLabels(node).any { label -> label.contains("search chats") }
     }
-    val hasNewMessage = findByText("New Message").isNotEmpty()
     val markerNames = arrayOf("Chats", "Contacts", "Settings", "Profile")
     var markerCount = 0
     for (marker in markerNames) {
@@ -2108,7 +2107,6 @@ class HabitAccessibilityService : AccessibilityService() {
     var hasPhotoEditor = false
     var hasSeekBar = false
     var hasSurfaceView = false
-    var hasForward = false
     var hasMessage = false
     var hasChats = false
     var topGoBack = false
@@ -2141,10 +2139,7 @@ class HabitAccessibilityService : AccessibilityService() {
 
       for (label in normalizedLabels(node)) {
         if (label.contains("photo editor")) hasPhotoEditor = true
-        if (label.contains("forward")) {
-          hasForward = true
-          if (inTop) topForward = true
-        }
+        if (label.contains("forward") && inTop) topForward = true
         if (label.contains("go back") && inTop) topGoBack = true
         if (label == "message" || label == "new message") hasMessage = true
         if (label == "chats" || label.contains("search chats")) hasChats = true
@@ -2166,8 +2161,8 @@ class HabitAccessibilityService : AccessibilityService() {
       }
     }
 
-    val isHomeChatList = !hasPhotoEditor && !hasSeekBar && !hasSurfaceView && !hasForward &&
-      hasSearchChatsEditText && hasNewMessage && markerCount >= 3
+    val isHomeChatList = !hasPhotoEditor && !hasSeekBar && !hasSurfaceView && !topGoBack &&
+      !topForward && hasSearchChatsEditText && markerCount >= 3
 
     // The video controls sit in the middle and at the bottom of Telegram's player, never in
     // the top 20%, so the player markers are matched anywhere on screen while the navigation
