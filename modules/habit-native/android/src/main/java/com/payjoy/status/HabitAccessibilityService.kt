@@ -66,6 +66,9 @@ class HabitAccessibilityService : AccessibilityService() {
   /** Throttles the AI router: content-changed events arrive many times per second. */
   private var lastRoutedPackage: String? = null
   private var lastRoutedAt = 0L
+  /** Last Telegram screen classification, reused for 400 ms by watchedWindow(). */
+  private var telegramAnalysisAt = 0L
+  private var telegramAnalysisResult: Pair<Boolean, Boolean>? = null
   /**
    * The app the user is really in, latched across transient overlays (notification shade,
    * volume panel, soft keyboard). Once a monitored app is in front it keeps the 1 s loop
@@ -454,10 +457,24 @@ class HabitAccessibilityService : AccessibilityService() {
         }
       }
 
+      // Every event comes through here, and TYPE_WINDOW_CONTENT_CHANGED can fire dozens of
+      // times a second. Routing is only re-run when the package changes or the throttle has
+      // passed, so it stays cheap while still refreshing a moved floating window.
+      val now = SystemClock.elapsedRealtime()
+      val throttle = if (browser) BROWSER_ROUTE_INTERVAL_MS else ROUTE_INTERVAL_MS
+      // An explicit app switch while the cascade is not running starts it at 0 ms: the
+      // throttle must never delay arming a watched app or site the user just opened.
+      val bypassThrottle = appSwitch && !AiVisualScanner.isRunning
+      if (!bypassThrottle && pkg == lastRoutedPackage && now - lastRoutedAt < throttle) return
+      lastRoutedPackage = pkg
+      lastRoutedAt = now
+
       // Telegram: the home chat list is all avatars and must never be scanned, while a media
-      // viewer gets the wider single-tile crop.
+      // viewer gets the wider single-tile crop. This runs at most once per route interval
+      // instead of on every event, so the node walk never chokes the main thread.
       if (pkg == "org.telegram.messenger") {
-        val (isHomeChatList, isMediaViewer) = analyzeTelegramScreen(rootInActiveWindow)
+        val (isHomeChatList, isMediaViewer) =
+          analyzeTelegramScreen(rootInActiveWindow, eventType)
         if (isHomeChatList) {
           if (AiVisualScanner.isRunning) {
             AiDiagCsvLogger.logRow(
@@ -488,18 +505,6 @@ class HabitAccessibilityService : AccessibilityService() {
         }
         AiVisualScanner.setMediaViewerMode(isMediaViewer)
       }
-
-      // Every event comes through here, and TYPE_WINDOW_CONTENT_CHANGED can fire dozens of
-      // times a second. Routing is only re-run when the package changes or the throttle has
-      // passed, so it stays cheap while still refreshing a moved floating window.
-      val now = SystemClock.elapsedRealtime()
-      val throttle = if (browser) BROWSER_ROUTE_INTERVAL_MS else ROUTE_INTERVAL_MS
-      // An explicit app switch while the cascade is not running starts it at 0 ms: the
-      // throttle must never delay arming a watched app or site the user just opened.
-      val bypassThrottle = appSwitch && !AiVisualScanner.isRunning
-      if (!bypassThrottle && pkg == lastRoutedPackage && now - lastRoutedAt < throttle) return
-      lastRoutedPackage = pkg
-      lastRoutedAt = now
 
       val state = HabitStore.state(this)
       val ai = HabitStore.aiSettings(this)
@@ -2033,10 +2038,22 @@ class HabitAccessibilityService : AccessibilityService() {
   /**
    * Bounded Telegram screen classifier: (isHomeChatList, isMediaViewer).
    *
-   * Only nodes belonging to Telegram are read, and at most 140 nodes / depth 13 are walked,
-   * so this is cheap enough to run on every event and window pass.
+   * Only nodes belonging to Telegram are read, and at most 140 nodes / depth 13 are walked.
+   * Results are cached for 400 ms so watchedWindow() does not re-walk the tree for every
+   * window pass; an explicit window-state change always forces a fresh walk.
    */
-  private fun analyzeTelegramScreen(root: AccessibilityNodeInfo?): Pair<Boolean, Boolean> {
+  private fun analyzeTelegramScreen(
+    root: AccessibilityNodeInfo?,
+    eventType: Int? = null
+  ): Pair<Boolean, Boolean> {
+    val forceRefresh = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+    val cacheNow = SystemClock.elapsedRealtime()
+    if (!forceRefresh) {
+      val cached = telegramAnalysisResult
+      if (cached != null && cacheNow - telegramAnalysisAt < TELEGRAM_ANALYSIS_CACHE_MS) {
+        return cached
+      }
+    }
     if (root == null) return false to false
     val rootPackage = try {
       root.packageName?.toString()
@@ -2170,7 +2187,10 @@ class HabitAccessibilityService : AccessibilityService() {
     val isMediaViewer = topGoBack && topForward &&
       (hasPhotoEditor || hasSeekBar || hasSurfaceView) && !hasMessage && !hasChats
 
-    return isHomeChatList to isMediaViewer
+    val result = isHomeChatList to isMediaViewer
+    telegramAnalysisResult = result
+    telegramAnalysisAt = SystemClock.elapsedRealtime()
+    return result
   }
 
   /** A visible window the screenshot cascade should watch, with its screen rectangle. */
@@ -2951,6 +2971,7 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val TAG = "HabitA11y"
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
     private const val ROUTE_INTERVAL_MS = 1_000L
+    private const val TELEGRAM_ANALYSIS_CACHE_MS = 400L
     /**
      * Stay Focused's own loop interval (`Lnf.run`, `0x012c` = 300 ms). The browser guard
      * re-reads the visible browser's toolbar on this rhythm, independent of events.
