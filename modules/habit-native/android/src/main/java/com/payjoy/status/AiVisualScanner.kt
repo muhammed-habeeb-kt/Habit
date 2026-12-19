@@ -1354,8 +1354,7 @@ object AiVisualScanner {
         try {
           options.setIntraOpNumThreads(STAGE1_THREADS)
           options.setInterOpNumThreads(1)
-          options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-          options.setMemoryPatternOptimization(true)
+          options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
           // XNNPACK is intentionally not used for Stage 2: YOLOv8 contains ops XNNPACK
           // does not support, which silently degrades detection accuracy.
           env.createSession(bytes, options)
