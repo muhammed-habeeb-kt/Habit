@@ -259,8 +259,8 @@ class HabitAccessibilityService : AccessibilityService() {
     // An event can also be attributed to another package (SystemUI, the launcher) while a
     // Settings page is already in front, so the front window is checked on every event too;
     // the shield then arms from that window instead of waiting for a Settings event.
-    val settingsEvent = isSettingsPackage(pkg)
-    if (settingsEvent || foregroundPackage()?.let { isSettingsPackage(it) } == true) {
+    val settingsEvent = isSettingsOrDialogPackage(pkg)
+    if (settingsEvent || foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true) {
       if (scanTamperWindows(if (settingsEvent) safeEvent else null)) return
       armTamperWatch()
     }
@@ -2391,9 +2391,16 @@ class HabitAccessibilityService : AccessibilityService() {
       if (roots.any { root -> tamperRootMentionsHabit(root, ownPackage) }) {
         isHabitAppInfoContext = true
         habitAppInfoContextAt = now
+      } else if (
+        roots.any { root ->
+          tamperRootHasText(root, "App info") || tamperRootHasText(root, "Advanced settings")
+        }
+      ) {
+        // Clearly another app's App info screen (Brave, etc.): drop Habit context before any
+        // fatal check, including the fast path, so it is never false-blocked.
+        isHabitAppInfoContext = false
       }
-      val quickHabitContext = isHabitAppInfoContext &&
-        now - habitAppInfoContextAt < HABIT_CONTEXT_TTL_MS
+      val quickHabitContext = habitContextActive(now)
       if (tamperFastPathHit(roots, quickHabitContext)) {
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
@@ -2414,14 +2421,15 @@ class HabitAccessibilityService : AccessibilityService() {
         isHabitAppInfoContext = true
         habitAppInfoContextAt = now
       } else if (texts.any { text ->
-          text.contains("app info") || text.contains("advanced settings")
+          (text.contains("app info") || text.contains("advanced settings")) &&
+            !text.contains("habit") &&
+            !text.contains(ownPackage)
         }
       ) {
         // Clear the context early only when the screen clearly belongs to another app.
         isHabitAppInfoContext = false
       }
-      val habitContext = isHabitAppInfoContext &&
-        now - habitAppInfoContextAt < HABIT_CONTEXT_TTL_MS
+      val habitContext = habitContextActive(now)
       if (!habitContext) isHabitAppInfoContext = false
 
       for (text in texts) {
@@ -2441,6 +2449,20 @@ class HabitAccessibilityService : AccessibilityService() {
     }
   }
 
+  /** True while Habit's App info context is still fresh (within the 15 s TTL). */
+  private fun habitContextActive(now: Long = SystemClock.elapsedRealtime()): Boolean =
+    isHabitAppInfoContext && now - habitAppInfoContextAt < HABIT_CONTEXT_TTL_MS
+
+  /**
+   * True while Strict or Aggressive lock is active. Unreadable state fails closed.
+   */
+  private fun strictLockActive(): Boolean = try {
+    val st = HabitStore.state(this)
+    st.protectionEnabled && st.mode != ProtectionState.MODE_NORMAL
+  } catch (_: Throwable) {
+    true
+  }
+
   /** True while a Settings package is really in front of the user. */
   private fun settingsInFront(): Boolean {
     val rootPackage = try {
@@ -2448,7 +2470,7 @@ class HabitAccessibilityService : AccessibilityService() {
     } catch (error: Throwable) {
       null
     }
-    if (rootPackage != null && rootPackage != packageName) return isSettingsPackage(rootPackage)
+    if (rootPackage != null && rootPackage != packageName) return isSettingsOrDialogPackage(rootPackage)
     // Either Android hides the active root during a transition, or Habit's own BlockOverlay
     // is the active window over Settings; any Settings window still on screen keeps the watch
     // armed instead of dropping it.
@@ -2504,6 +2526,24 @@ class HabitAccessibilityService : AccessibilityService() {
         if (tamperRootHasText(root, needle)) return true
       }
     }
+    // Under Strict / Aggressive lock Habit's own App info / Storage page is fatal on entry,
+    // so even the first frame before Force stop can be tapped blocks immediately.
+    val strictLock = strictLockActive()
+    if (habitContext && strictLock) {
+      val ownPage = arrayOf(
+        "App info",
+        "Advanced settings",
+        "Storage",
+        "Force stop",
+        "Clear data",
+        "Clear all data"
+      )
+      for (root in roots) {
+        for (needle in ownPage) {
+          if (tamperRootHasText(root, needle)) return true
+        }
+      }
+    }
     return false
   }
 
@@ -2517,6 +2557,14 @@ class HabitAccessibilityService : AccessibilityService() {
       pkg.contains(".settings") ||
       pkg.contains("securitycenter") ||
       pkg.contains("packageinstaller")
+
+  /**
+   * Settings packages plus the "android" system window while Habit's App info context is
+   * fresh: MIUI sometimes attributes its "Force stop?" confirmation dialog to "android",
+   * so that dialog must be scanned too, but only inside Habit's own context.
+   */
+  private fun isSettingsOrDialogPackage(pkg: String): Boolean =
+    isSettingsPackage(pkg) || (pkg == "android" && habitContextActive())
 
   /** Roots of every window that belongs to a settings, security or installer package. */
   private fun settingsRoots(activeRoot: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> {
@@ -2533,7 +2581,7 @@ class HabitAccessibilityService : AccessibilityService() {
         } catch (error: Throwable) {
           null
         }
-        if (pkg == null || !isSettingsPackage(pkg)) return@forEach
+        if (pkg == null || !isSettingsOrDialogPackage(pkg)) return@forEach
         if (roots.none { it == root }) roots.add(root)
       }
     } catch (error: Throwable) {
@@ -2546,7 +2594,7 @@ class HabitAccessibilityService : AccessibilityService() {
       } catch (error: Throwable) {
         null
       }
-      if (pkg != null && isSettingsPackage(pkg) && roots.none { it == activeRoot }) {
+      if (pkg != null && isSettingsOrDialogPackage(pkg) && roots.none { it == activeRoot }) {
         roots.add(activeRoot)
       }
     }
@@ -2676,6 +2724,28 @@ class HabitAccessibilityService : AccessibilityService() {
     }
 
     if (!habitContext) return false
+
+    // Under Strict or Aggressive lock, Habit's own App info / Storage page is blocked on
+    // entry (0 ms) instead of merely on a destructive tap, so the Force stop dialog can
+    // never even be opened. Normal mode / unlocked still allows App info for permissions
+    // and restricted-settings setup.
+    val strictLock = try {
+      val st = HabitStore.state(this)
+      st.protectionEnabled && st.mode != ProtectionState.MODE_NORMAL
+    } catch (_: Throwable) {
+      true
+    }
+    if (
+      strictLock &&
+      (text.contains("app info") ||
+        text.contains("advanced settings") ||
+        text.contains("storage") ||
+        text.contains("force stop") ||
+        text.contains("clear data") ||
+        text.contains("clear all data"))
+    ) {
+      return true
+    }
 
     // Screen C — Habit's device-admin deactivation page. Blocked on entry, exactly like the
     // accessibility toggle: lowering the mode needs Habit's own unlock flow first.
