@@ -51,7 +51,9 @@ object HabitGuard {
   /** Time the overlay stays attached after Home fires, so the browser never flashes. */
   private const val DISMISS_HIDE_DELAY_MS = 180L
   /** Closing animations after leaving the block screen must not reopen it. */
-  private const val POST_DISMISS_GRACE_MS = 1_000L
+  private const val POST_DISMISS_GRACE_MS = 600L
+  /** One AI block per 400 ms: guards stacked triggers, never suppresses a later attempt. */
+  private const val AI_BLOCK_GUARD_MS = 400L
   /** Follow-up floating-window close checks after a Home transition starts. */
   private val FLOATING_WINDOW_RECHECK_MS = longArrayOf(250L, 550L)
 
@@ -62,6 +64,7 @@ object HabitGuard {
   @Volatile private var lastTamperAt = 0L
   @Volatile private var lastIncognitoAt = 0L
   @Volatile private var lastBrowserBlockAt = 0L
+  @Volatile private var lastAiBlockAt = 0L
   @Volatile private var dismissing = false
   @Volatile private var postDismissGraceUntil = 0L
   /** Package of the app that was just blocked by the AI scanner, for window cleanup. */
@@ -185,7 +188,13 @@ object HabitGuard {
     if (!HabitStore.aiSettings(context).enabled) return
     if (!HabitStore.state(context).protectionEnabled) return
 
-    val total = HabitStore.registerAttempt(context, "ai:$matchKey") ?: return
+    val now = SystemClock.elapsedRealtime()
+    if (now < postDismissGraceUntil || now - lastAiBlockAt < AI_BLOCK_GUARD_MS || isBlockScreenShowing()) return
+    lastAiBlockAt = now
+
+    // The daily counter dedupes per 5 s, but the block screen must always fire again.
+    val total = HabitStore.registerAttempt(context, "ai:$matchKey")
+      ?: HabitStore.attemptsToday(context)
     // `matchKey` is "<package>:ai-screenshot", so the package is recoverable for the
     // still-in-front check that decides whether Home is needed as well as Back.
     val packageHint = matchKey.substringBefore(':').takeIf { it.contains('.') }
@@ -563,29 +572,27 @@ object HabitGuard {
   }
 
   /**
-   * Clean exit to the launcher: starts the HOME activity directly from the bound
-   * AccessibilityService instead of firing BACK + HOME in the same frame. HyperOS shrinks an
-   * app into a floating mini-window when Back and Home collide during an activity/video
-   * transition; a single launcher intent avoids that freeform path entirely. Falls back to
-   * GLOBAL_ACTION_HOME only if the launcher intent cannot be started.
+   * Clean exit to the launcher: GLOBAL_ACTION_HOME first (no Back), because Android's 5 s
+   * app-switch limit suppresses a background startActivity(HOME) and that made
+   * "← Go back" fail within 5 s of a previous exit. Falls back to the launcher intent only
+   * if performGlobalAction returns false.
    */
   private fun goHomeCleanly(currentService: HabitAccessibilityService) {
-    val launched = try {
+    val wentHome = try {
+      currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+    } catch (error: Throwable) {
+      Log.w(TAG, "Home action failed: ${error.message}")
+      false
+    }
+    if (wentHome) return
+    try {
       val intent = Intent(Intent.ACTION_MAIN).apply {
         addCategory(Intent.CATEGORY_HOME)
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
       }
       currentService.startActivity(intent)
-      true
     } catch (error: Throwable) {
       Log.w(TAG, "Launcher intent failed: ${error.message}")
-      false
-    }
-    if (launched) return
-    try {
-      currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-    } catch (error: Throwable) {
-      Log.w(TAG, "Home action failed: ${error.message}")
     }
   }
 
