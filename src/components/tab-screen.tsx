@@ -20,10 +20,6 @@ export function TabScreen({ children }: { children: ReactNode }) {
   );
 }
 
-export function SectionLabel({ children }: { children: ReactNode }) {
-  return <View style={styles.sectionLabel}>{children}</View>;
-}
-
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: Palette.canvas },
   safe: { flex: 1 },
@@ -36,5 +32,4 @@ const styles = StyleSheet.create({
     paddingBottom: Space.tabBar,
     gap: Space.md,
   },
-  sectionLabel: { marginTop: Space.sm },
 });
