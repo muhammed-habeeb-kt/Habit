@@ -1570,7 +1570,7 @@ object AiVisualScanner {
     // A browser block names the website (`• AI • TELEGRAM.ORG`), an app block the app.
     val label = appLabel ?: domain?.uppercase() ?: appLabelFor(context, pkg)
     // Stop before the overlay exists so the covered screen is never classified again.
-    stop("blocked")
+    stop()
     HabitGuard.onAiMatch(
       context,
       "$pkg:ai-screenshot${domain?.let { ":$it" } ?: ""}",
