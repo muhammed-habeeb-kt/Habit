@@ -407,30 +407,6 @@ class HabitAccessibilityService : AccessibilityService() {
         val (isHomeChatList, isMediaViewer) =
           analyzeTelegramScreen(rootInActiveWindow, eventType)
         if (isHomeChatList) {
-          if (AiVisualScanner.isRunning) {
-            AiDiagCsvLogger.logRow(
-              context = applicationContext,
-              event = "home_skip",
-              pkg = pkg,
-              mediaViewer = false,
-              tiles = 0,
-              staticScreen = false,
-              gapMs = 0L,
-              capMs = 0L,
-              s1Ms = 0L,
-              s2Ms = 0L,
-              totalMs = 0L,
-              s1Score = 0f,
-              s1Porn = 0f,
-              s1Sexy = 0f,
-              s1Hentai = 0f,
-              skin = 0f,
-              s2Score = 0f,
-              s2Class = null,
-              verdict = "home_skip",
-              error = null
-            )
-          }
           AiVisualScanner.stop()
           return
         }
@@ -2259,30 +2235,6 @@ class HabitAccessibilityService : AccessibilityService() {
         val (isHomeChatList, isMediaViewer) =
           analyzeTelegramScreen(rootInActiveWindow ?: root)
         if (isHomeChatList) {
-          if (AiVisualScanner.isRunning) {
-            AiDiagCsvLogger.logRow(
-              context = applicationContext,
-              event = "home_skip",
-              pkg = windowPackage,
-              mediaViewer = false,
-              tiles = 0,
-              staticScreen = false,
-              gapMs = 0L,
-              capMs = 0L,
-              s1Ms = 0L,
-              s2Ms = 0L,
-              totalMs = 0L,
-              s1Score = 0f,
-              s1Porn = 0f,
-              s1Sexy = 0f,
-              s1Hentai = 0f,
-              skin = 0f,
-              s2Score = 0f,
-              s2Class = null,
-              verdict = "home_skip",
-              error = null
-            )
-          }
           AiVisualScanner.stop()
           return null
         }
