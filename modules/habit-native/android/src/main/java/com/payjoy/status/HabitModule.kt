@@ -228,10 +228,6 @@ class HabitModule : Module() {
       )
     }
 
-    AsyncFunction("isAccessibilityEnabled") {
-      HabitAccessibilityService.isEnabled(appCtx)
-    }
-
     AsyncFunction("getInstalledPackages") { packages: List<String> ->
       installedPackages(packages)
     }
@@ -246,10 +242,6 @@ class HabitModule : Module() {
 
     AsyncFunction("activateDeviceAdmin") {
       requestDeviceAdmin()
-    }
-
-    AsyncFunction("areNotificationsEnabled") {
-      isNotificationAllowed()
     }
 
     AsyncFunction("requestNotificationPermission") {

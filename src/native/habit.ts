@@ -243,8 +243,6 @@ type HabitNativeModule = {
   testAiModels(): Promise<AiModelSelfTest>;
   canDrawOverlays(): Promise<boolean>;
   openOverlaySettings(): Promise<boolean>;
-  isAccessibilityEnabled(): Promise<boolean>;
-  areNotificationsEnabled(): Promise<boolean>;
   requestNotificationPermission(): Promise<boolean>;
   setRestrictedSettingsVisited(visited: boolean): Promise<boolean>;
   openAccessibilitySettings(): Promise<boolean>;
@@ -648,10 +646,6 @@ export async function setIncognitoBlockingEnabled(enabled: boolean): Promise<AiS
   return fallbackAiSettings;
 }
 
-/** False on an APK whose native module predates the incognito-tab bridge. */
-export const canSetIncognitoBlocking =
-  native != null && typeof native.setIncognitoBlockingEnabled === 'function';
-
 export async function setAiWatchedApps(watchedApps: string[]): Promise<AiSettings> {
   if (!native) {
     fallbackAiSettings = { ...fallbackAiSettings, monitoredAppPackages: watchedApps };
@@ -715,10 +709,6 @@ export function normalizeDomain(input: string): string {
   while (value.endsWith('.')) value = value.slice(0, -1);
   if (!/^[a-z0-9-]+([.][a-z0-9-]+)+$/.test(value)) return '';
   return value;
-}
-
-export function isAccessibilityEnabled(): Promise<boolean> {
-  return safeCall(() => native!.isAccessibilityEnabled(), false);
 }
 
 /** False on an APK whose native module predates the AI diagnostics bridge. */
@@ -796,10 +786,6 @@ export function canDrawOverlays(): Promise<boolean> {
 export function openOverlaySettings(): Promise<boolean> {
   if (!native || typeof native.openOverlaySettings !== 'function') return Promise.resolve(false);
   return safeCall(() => native!.openOverlaySettings(), false);
-}
-
-export function areNotificationsEnabled(): Promise<boolean> {
-  return safeCall(() => native!.areNotificationsEnabled(), false);
 }
 
 export function requestNotificationPermission(): Promise<boolean> {
