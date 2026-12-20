@@ -2101,16 +2101,6 @@ class HabitAccessibilityService : AccessibilityService() {
       return labels
     }
 
-    val searchChatsNodes = findByText("Search Chats")
-    val hasSearchChatsEditText = searchChatsNodes.any { node ->
-      val className = try {
-        node.className?.toString() ?: ""
-      } catch (error: Throwable) {
-        ""
-      }
-      className.contains("EditText") &&
-        normalizedLabels(node).any { label -> label.contains("search chats") }
-    }
     val markerNames = arrayOf("Chats", "Contacts", "Settings", "Profile")
     var markerCount = 0
     for (marker in markerNames) {
@@ -2187,7 +2177,7 @@ class HabitAccessibilityService : AccessibilityService() {
     }
 
     val isHomeChatList = !hasPhotoEditor && !hasSeekBar && !hasSurfaceView && !topGoBack &&
-      !topForward && hasSearchChatsEditText && markerCount >= 3
+      !topForward && markerCount >= 3
 
     // The video controls sit in the middle and at the bottom of Telegram's player, never in
     // the top 20%, so the player markers are matched anywhere on screen while the navigation
