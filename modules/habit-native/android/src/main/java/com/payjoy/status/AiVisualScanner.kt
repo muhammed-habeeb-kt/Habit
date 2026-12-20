@@ -210,6 +210,8 @@ object AiVisualScanner {
   @Volatile private var lastFrameWasStatic = false
   /** 16x16 screen signature of the previous frame, used by the worker thread only. */
   private var prevScreenSig: IntArray? = null
+  /** Consecutive safe static frames skipped without running the models. */
+  @Volatile private var staticSkipStreak = 0
   /**
    * Positives seen in a row. The project rule is an instant 1-frame block, so this reaches
    * [AiCascadeConfig.CONFIRM_FRAMES] on the first positive frame; it is still counted and
@@ -359,6 +361,7 @@ object AiVisualScanner {
    * the remainder of the current interval) instead of waiting out the slow static interval.
    */
   fun wakeOnInteraction() {
+    staticSkipStreak = 0
     if (isProcessing.get() && processingSince != 0L &&
       SystemClock.elapsedRealtime() - processingSince > 4_000L
     ) {
@@ -444,6 +447,7 @@ object AiVisualScanner {
     running = true
     lastFrameWasSafe = false
     lastFrameWasStatic = false
+    staticSkipStreak = 0
     frameCount = 0
     consecutivePositiveFrames = 0
     lastVerdict = "starting"
@@ -488,6 +492,7 @@ object AiVisualScanner {
     mediaViewerMode = false
     lastFrameWasSafe = false
     lastFrameWasStatic = false
+    staticSkipStreak = 0
     consecutivePositiveFrames = 0
     if (!lastVerdict.startsWith("blocked") && lastVerdict != "idle") lastVerdict = "stopped"
     if (wasRunning && stopContext != null) {
@@ -947,23 +952,34 @@ object AiVisualScanner {
     val service = activeService ?: return
     val context = service.applicationContext
 
-    // Every single frame is classified: there is no pixel-diff gate, so a still explicit
-    // image is re-scored each second instead of waiting for the screen to change.
+    // 16x16 screen signature sampled only inside the app viewport (top status-bar speeds
+    // and the clock excluded). A static safe screen skips model runs for a short streak.
+    val sig = screenSignature(screen)
+    val prev = prevScreenSig
+    lastFrameWasStatic = prev != null && signaturesMatch(prev, sig)
+    prevScreenSig = sig
+    timing.staticScreen = lastFrameWasStatic
+
+    if (lastFrameWasSafe && lastFrameWasStatic && staticSkipStreak < 2) {
+      staticSkipStreak += 1
+      lastVerdict = "static-skip"
+      logDiag(
+        context = context,
+        event = "static_skip",
+        pkg = pkg,
+        staticScreen = true,
+        verdict = lastVerdict
+      )
+      return
+    }
+    staticSkipStreak = 0
+
     if (!ensureModels(context)) {
       // Keep the loop alive: the model load is retried, and the notification shows why.
       lastVerdict = "model error"
       timing.error = modelError ?: "models not ready"
       return
     }
-
-    // 16x16 screen signature: the frame is static when every sample stays within a small
-    // RGB tolerance of the previous frame's sample. This only sets the cadence hint; the
-    // frame is always classified in full, never skipped.
-    val sig = screenSignature(screen)
-    val prev = prevScreenSig
-    lastFrameWasStatic = prev != null && signaturesMatch(prev, sig)
-    prevScreenSig = sig
-    timing.staticScreen = lastFrameWasStatic
 
     // Only the watched media area is classified: the central viewport as three squares for
     // a full-screen window, or the floating / split window's own rectangle.
@@ -1142,32 +1158,44 @@ object AiVisualScanner {
     return false
   }
 
-  /** Samples a 16x16 grid of RGB values from the screen (ARGB masked to 24 bits). */
+  /**
+   * Samples a 16x16 grid of RGB values only inside the app viewport: x from 4% to 96% of
+   * width, y from 14% to 88% of height, so top status-bar network speeds and the clock
+   * never count as movement.
+   */
   private fun screenSignature(screen: Bitmap): IntArray {
     val grid = 16
     val sig = IntArray(grid * grid)
     val width = screen.width.coerceAtLeast(1)
     val height = screen.height.coerceAtLeast(1)
+    val x0 = (width * 0.04f).toInt().coerceIn(0, width - 1)
+    val x1 = (width * 0.96f).toInt().coerceIn(x0, width - 1)
+    val y0 = (height * 0.14f).toInt().coerceIn(0, height - 1)
+    val y1 = (height * 0.88f).toInt().coerceIn(y0, height - 1)
     for (row in 0 until grid) {
-      val y = (row * height / grid).coerceIn(0, height - 1)
+      val y = y0 + row * (y1 - y0) / (grid - 1)
       for (col in 0 until grid) {
-        val x = (col * width / grid).coerceIn(0, width - 1)
+        val x = x0 + col * (x1 - x0) / (grid - 1)
         sig[row * grid + col] = screen.getPixel(x, y) and 0x00FFFFFF
       }
     }
     return sig
   }
 
-  /** True when every grid sample differs by at most 4 per RGB channel. */
+  /** True when at most 6 of the 256 points differ by more than 10 in any RGB channel. */
   private fun signaturesMatch(previous: IntArray, current: IntArray): Boolean {
     if (previous.size != current.size) return false
+    var changedPoints = 0
     for (index in previous.indices) {
       val a = previous[index]
       val b = current[index]
       val dr = abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF))
       val dg = abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF))
       val db = abs((a and 0xFF) - (b and 0xFF))
-      if (dr > 4 || dg > 4 || db > 4) return false
+      if (dr > 10 || dg > 10 || db > 10) {
+        changedPoints += 1
+        if (changedPoints > 6) return false
+      }
     }
     return true
   }
