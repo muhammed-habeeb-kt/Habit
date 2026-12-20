@@ -32,14 +32,6 @@ import androidx.core.content.ContextCompat/**
  * never takes a screenshot, and nothing is stored except a per-day counter.
  */
 class HabitAccessibilityService : AccessibilityService() {
-  /** Drives the 250 ms content-changed throttle and its 300 ms trailing debounce. */
-  private val urlScanHandler = Handler(Looper.getMainLooper())
-  /** The last content-changed event that was scanned straight away (uptime clock). */
-  private var lastContentScanAt = 0L
-  /** The newest content-changed event of a throttled burst, waiting for the debounce. */
-  private var pendingContentEvent: AccessibilityEvent? = null
-  /** Runs once the debounce has elapsed; see [scheduleContentScan]. */
-  private val flushContentScan = Runnable { flushPendingContentScan() }
   /**
    * Every browser installed on the phone, discovered through PackageManager instead of a
    * hardcoded list, so Brave, DuckDuckGo, Vivaldi, Kiwi, UC, Tor and anything else that
@@ -327,75 +319,6 @@ class HabitAccessibilityService : AccessibilityService() {
     if (!isBrowserPackage(pkg)) return
     // The synchronous `StayFocusedBrowserEngine.offer` above already read this event's
     // source and re-read the live toolbar, so there is no delayed scan to queue here.
-  }
-
-  /**
-   * 250 ms throttle for content changes, with the newest event kept for a 300 ms trailing
-   * debounce.
-   *
-   * The first content change of a quiet period is queued immediately. Every change inside
-   * the next 250 ms replaces [pendingContentEvent] (the older copy is recycled) and re-arms
-   * the debounce, so a burst ends with exactly one scan of its final state — never with the
-   * final event dropped, which is what a blind skip did.
-   */
-  private fun scheduleContentScan(event: AccessibilityEvent) {
-    val copy = try {
-      AccessibilityEvent.obtain(event)
-    } catch (error: Throwable) {
-      Log.w(TAG, "Could not copy browser event: ${error.message}")
-      return
-    }
-    val superseded = pendingContentEvent
-    pendingContentEvent = copy
-    recycleEventQuietly(superseded)
-
-    // One clock only: elapsedRealtime everywhere, never a mix with uptimeMillis (uptime
-    // stops in deep sleep, which made the throttle behave differently across a sleep).
-    val now = SystemClock.elapsedRealtime()
-    if (now - lastContentScanAt < CONTENT_SCAN_THROTTLE_MS) {
-      urlScanHandler.removeCallbacks(flushContentScan)
-      urlScanHandler.postDelayed(flushContentScan, CONTENT_SCAN_DEBOUNCE_MS)
-      return
-    }
-    lastContentScanAt = now
-    urlScanHandler.removeCallbacks(flushContentScan)
-    pendingContentEvent = null
-    offerUrlScan(copy)
-  }
-
-  /** Queues the event the trailing debounce kept and reopens the throttle window. */
-  private fun flushPendingContentScan() {
-    val event = pendingContentEvent ?: return
-    pendingContentEvent = null
-    lastContentScanAt = SystemClock.elapsedRealtime()
-    offerUrlScan(event)
-  }
-
-  /**
-   * Offers one browser event to Stay Focused's engine.
-   *
-   * The engine reads the bar **inside this call**, on the main thread, while `event.source`
-   * is still valid: Android recycles the event and seals its source node as soon as the
-   * callback returns, which is why a background worker could never read it. The live
-   * toolbar read on every 300 ms pass is the second, independent path.
-   */
-  private fun enqueueUrlScan(event: AccessibilityEvent) {
-    StayFocusedBrowserEngine.offer(event)
-  }
-
-  /** Same, for an event this class already owns a copy of. */
-  private fun offerUrlScan(copy: AccessibilityEvent) {
-    StayFocusedBrowserEngine.offer(copy)
-    recycleEventQuietly(copy)
-  }
-
-  private fun recycleEventQuietly(event: AccessibilityEvent?) {
-    if (event == null) return
-    try {
-      event.recycle()
-    } catch (error: Throwable) {
-      // Already recycled.
-    }
   }
 
   override fun onInterrupt() = Unit
@@ -2847,12 +2770,9 @@ class HabitAccessibilityService : AccessibilityService() {
     super.onDestroy()
   }
 
-  /** Ends the SF worker/loop and drops everything still queued. */
+  /** Ends the SF browser engine worker and its 300 ms loop. */
   private fun stopUrlScanWorker() {
     StayFocusedBrowserEngine.detach()
-    urlScanHandler.removeCallbacks(flushContentScan)
-    recycleEventQuietly(pendingContentEvent)
-    pendingContentEvent = null
   }
 
   /**
@@ -2970,16 +2890,8 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
     private const val ROUTE_INTERVAL_MS = 1_000L
     private const val TELEGRAM_ANALYSIS_CACHE_MS = 400L
-    /**
-     * Stay Focused's own loop interval (`Lnf.run`, `0x012c` = 300 ms). The browser guard
-     * re-reads the visible browser's toolbar on this rhythm, independent of events.
-     */
-    /** Content changes closer together than this are coalesced into one trailing scan. */
     /** Main-looper cadence of the browser guard, identical to Stay Focused's `Lnf` 300 ms. */
     private const val BROWSER_GUARD_INTERVAL_MS = 300L
-    private const val CONTENT_SCAN_THROTTLE_MS = 250L
-    /** Trailing-edge delay of that throttle: the burst's final event is never dropped. */
-    private const val CONTENT_SCAN_DEBOUNCE_MS = 300L
     /** A watched window smaller than this is a thumbnail and is not routed to the scanner. */
     private const val MIN_WATCHED_WINDOW_PX = 80
     /** Browsers re-read their URL bar on this cadence so a site change stops scanning fast. */
