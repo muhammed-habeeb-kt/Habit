@@ -21,9 +21,9 @@ object HabitGuard {
    * Escape pulses for a tamper block: each one fires Back twice then Home, so a fragment
    * transition that swallows the first Back cannot leave Settings in front.
    */
-  private val TAMPER_PULSE_DELAYS_MS = longArrayOf(0L, 80L, 180L, 320L)
+  private val TAMPER_PULSE_DELAYS_MS = longArrayOf(0L, 35L, 80L, 150L, 260L)
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
-  private const val TAMPER_KICK_COOLDOWN_MS = 400L
+  private const val TAMPER_KICK_COOLDOWN_MS = 80L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
   /**
    * The page a blocked browser tab is overwritten with.
@@ -328,7 +328,7 @@ object HabitGuard {
    */
   fun onTamperDetected(context: Context) {
     val now = SystemClock.elapsedRealtime()
-    if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS) return
+    if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS && isBlockScreenShowing()) return
     if (!tamperShieldActive(context)) return
     lastTamperAt = now
 
