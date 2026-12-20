@@ -1773,8 +1773,11 @@ object AiVisualScanner {
   private fun isActive(pkg: String): Boolean = running && activePackage == pkg
 
   private fun isScreenInteractive(service: AccessibilityService): Boolean {
-    val power = service.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
-    return power.isInteractive
+    val power = service.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    if (power != null && !power.isInteractive) return false
+    val km = service.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+    if (km?.isKeyguardLocked == true) return false
+    return true
   }
 
   private fun canDrawOverlays(context: Context): Boolean = try {
