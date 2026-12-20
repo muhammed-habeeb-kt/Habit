@@ -184,8 +184,6 @@ object AdultFilter {
     }
   }
 
-  fun loadedAssetCount(): Int = assetIndex?.hi?.size ?: 0
-
   private fun binarySearch128(host: String): Boolean {
     val index = assetIndex ?: return false
     val digest = sha256Local.get()!!.digest(host.toByteArray(Charsets.UTF_8))

@@ -21,8 +21,6 @@ import android.util.Log
 object HabitUnlock {
   private const val TAG = "HabitUnlock"
 
-  /** Floor and default for the wait-it-out timer; the user may configure up to 24h. */
-  const val MIN_COOLDOWN_MS = 3L * 60L * 60L * 1000L
   const val DEBUG_COOLDOWN_MS = 60L * 1000L
 
   private const val PERSIST_INTERVAL_MS = 5_000L
