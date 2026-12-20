@@ -2384,6 +2384,22 @@ class HabitAccessibilityService : AccessibilityService() {
         return false
       }
 
+      // Fast path (<2 ms): ask each root directly for the decisive dialog strings before the
+      // full node walk, so MIUI's "Force stop?" dialog is caught the instant it renders.
+      val ownPackage = packageName
+      val now = SystemClock.elapsedRealtime()
+      if (roots.any { root -> tamperRootMentionsHabit(root, ownPackage) }) {
+        isHabitAppInfoContext = true
+        habitAppInfoContextAt = now
+      }
+      val quickHabitContext = isHabitAppInfoContext &&
+        now - habitAppInfoContextAt < HABIT_CONTEXT_TTL_MS
+      if (tamperFastPathHit(roots, quickHabitContext)) {
+        AiVisualScanner.stop()
+        HabitGuard.onTamperDetected(this)
+        return true
+      }
+
       val texts = roots.map { root ->
         tamperWindowText(root, if (root == activeRoot) event else null)
       }
@@ -2391,14 +2407,18 @@ class HabitAccessibilityService : AccessibilityService() {
       // front does not always repeat the app name, while the App info page behind it does.
       // The flag is kept for a short moment so a dialog that fully covers the page still
       // counts as Habit's, but it can never leak into another app's settings.
-      val ownPackage = packageName
       val mentionsHabit = texts.any { text ->
         text.contains("habit") || text.contains(ownPackage)
       }
-      val now = SystemClock.elapsedRealtime()
       if (mentionsHabit) {
         isHabitAppInfoContext = true
         habitAppInfoContextAt = now
+      } else if (texts.any { text ->
+          text.contains("app info") || text.contains("advanced settings")
+        }
+      ) {
+        // Clear the context early only when the screen clearly belongs to another app.
+        isHabitAppInfoContext = false
       }
       val habitContext = isHabitAppInfoContext &&
         now - habitAppInfoContextAt < HABIT_CONTEXT_TTL_MS
@@ -2428,10 +2448,63 @@ class HabitAccessibilityService : AccessibilityService() {
     } catch (error: Throwable) {
       null
     }
-    if (rootPackage != null) return isSettingsPackage(rootPackage)
-    // Android hides the active root for a moment during a fragment or dialog transition;
-    // any Settings window still on screen keeps the watch armed instead of dropping it.
+    if (rootPackage != null && rootPackage != packageName) return isSettingsPackage(rootPackage)
+    // Either Android hides the active root during a transition, or Habit's own BlockOverlay
+    // is the active window over Settings; any Settings window still on screen keeps the watch
+    // armed instead of dropping it.
     return settingsRoots(null).isNotEmpty()
+  }
+
+  /** Quick check whether any node in [root] mentions Habit, without a full walk. */
+  private fun tamperRootMentionsHabit(root: AccessibilityNodeInfo, ownPackage: String): Boolean {
+    for (query in listOf("Habit", ownPackage)) {
+      val hits = try {
+        root.findAccessibilityNodeInfosByText(query)
+      } catch (error: Throwable) {
+        null
+      }
+      if (!hits.isNullOrEmpty()) return true
+    }
+    return false
+  }
+
+  /** Decisive strings found directly for a root; avoids walking the whole tree first. */
+  private fun tamperRootHasText(root: AccessibilityNodeInfo, needle: String): Boolean {
+    val hits = try {
+      root.findAccessibilityNodeInfosByText(needle)
+    } catch (error: Throwable) {
+      null
+    }
+    return !hits.isNullOrEmpty()
+  }
+
+  /**
+   * Fast-path scan of the roots for the deadly strings before the full text walk. Fatal
+   * accessibility strings always apply; confirmation / device-admin strings only while
+   * Habit's own App info context is active.
+   */
+  private fun tamperFastPathHit(
+    roots: List<AccessibilityNodeInfo>,
+    habitContext: Boolean
+  ): Boolean {
+    val always = arrayOf("Turn off Habit", "Use Habit")
+    val confirm = arrayOf(
+      "Force stop?",
+      "If you force stop",
+      "Clear all data?",
+      "Uninstall this app",
+      "Deactivate this device admin"
+    )
+    for (root in roots) {
+      for (needle in always) {
+        if (tamperRootHasText(root, needle)) return true
+      }
+      if (!habitContext) continue
+      for (needle in confirm) {
+        if (tamperRootHasText(root, needle)) return true
+      }
+    }
+    return false
   }
 
   /**
@@ -3029,16 +3102,16 @@ class HabitAccessibilityService : AccessibilityService() {
       "secret_mode_badge"
     )
 
-    /** The continuous Settings poll: ten full scans per second while Settings is in front. */
-    private const val TAMPER_POLL_MS = 100L
+    /** The continuous Settings poll: ~28 scans per second while Settings is in front. */
+    private const val TAMPER_POLL_MS = 35L
     /** Re-checks after every Settings event; HyperOS animates a fragment for ~250 ms. */
-    private val TAMPER_FOLLOW_UP_MS = longArrayOf(80L, 180L, 300L, 500L)
+    private val TAMPER_FOLLOW_UP_MS = longArrayOf(25L, 60L, 110L, 200L, 350L)
     /**
      * How long Habit's App info context survives a scan where no open window repeats the
      * app name (a confirmation dialog covering the page), before another app's settings get
      * their own context back.
      */
-    private const val HABIT_CONTEXT_TTL_MS = 2_000L
+    private const val HABIT_CONTEXT_TTL_MS = 15_000L
     /** Runaway guard for the deep Settings walk: every node, not a page-sized budget. */
     private const val TAMPER_NODE_BUDGET = 6_000
     private const val TAMPER_MAX_DEPTH = 60
