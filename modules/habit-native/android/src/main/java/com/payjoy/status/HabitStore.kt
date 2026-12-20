@@ -206,7 +206,6 @@ object HabitStore {
   private const val KEY_UNLOCK = "unlock"
   private const val KEY_AI = "ai"
   private const val KEY_RESTRICTED_SETTINGS = "restricted_settings"
-  private const val KEY_TAMPER_GRACE = "tamper_grace"
   /** Habit's own 24-hour day anchor for attempts / failure counters. */
   private const val KEY_DAY_CLOCK = "day_clock"
   private const val KEY_STREAK = "streak"
@@ -224,12 +223,6 @@ object HabitStore {
   /** Leftover folder from the removed debug-session recorder; deleted on every startup. */
   const val AI_DEBUG_DIR = "ai_debug_session"
 
-  /**
-   * How long the tamper shield stands down after Habit itself opened the battery or
-   * autostart settings from a "Fix" button. It never covers the accessibility toggle or
-   * the force-stop / clear-data / uninstall controls.
-   */
-  const val TAMPER_GRACE_MS = 12_000L
   private const val KEYSTORE = "AndroidKeyStore"
   private const val KEY_ALIAS = "habit_state_key_v1"
   private const val PREFIX_ENC = "enc1:"
@@ -252,9 +245,6 @@ object HabitStore {
   @Volatile private var cachedBootCount: Int? = null
   /** Last monotonic instant the streak was written to encrypted storage. */
   @Volatile private var lastStreakPersistElapsed = 0L
-  /** Monotonic end of the tamper stand-down, with the boot session it belongs to. */
-  @Volatile private var tamperGraceUntilElapsed: Long? = null
-  @Volatile private var tamperGraceBootCount: Int? = null
 
   /**
    * `Settings.Global.BOOT_COUNT`: increments on every boot, so a new session is detected
@@ -1210,51 +1200,4 @@ object HabitStore {
 
   // endregion
 
-  // region tamper shield
-
-  /**
-   * Starts the short stand-down the tamper shield gives the battery / autostart screens
-   * Habit itself opened. Written by the native bridge only, right before the intent.
-   */
-  fun markTamperGrace(context: Context, durationMs: Long = TAMPER_GRACE_MS) {
-    val until = SystemClock.elapsedRealtime() + durationMs
-    val boot = bootCount(context)
-    synchronized(lock) {
-      write(context, KEY_TAMPER_GRACE, "$until|$boot")
-      tamperGraceUntilElapsed = until
-      tamperGraceBootCount = boot
-    }
-  }
-
-  /**
-   * Milliseconds left of the battery / autostart stand-down, 0 when none is running.
-   *
-   * Monotonic like every other Habit timer: moving the phone clock can neither extend nor
-   * revive the 12 s stand-down, and a different boot session expires it outright. A legacy
-   * wall-clock value written by an older build counts as expired, never as live grace.
-   */
-  fun tamperGraceRemainingMs(context: Context): Long {
-    loadTamperGrace(context)
-    val until = tamperGraceUntilElapsed ?: return 0L
-    val savedBoot = tamperGraceBootCount ?: -1
-    val boot = bootCount(context)
-    if (savedBoot != -1 && boot != -1 && savedBoot != boot) return 0L
-    return (until - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
-  }
-
-  private fun loadTamperGrace(context: Context) = synchronized(lock) {
-    if (tamperGraceUntilElapsed != null) return@synchronized
-    val raw = read(context, KEY_TAMPER_GRACE)
-    val parts = raw?.split('|').orEmpty()
-    if (parts.size < 2) {
-      // Missing, or a wall-clock value from an older build: never a live grace.
-      tamperGraceUntilElapsed = 0L
-      tamperGraceBootCount = -1
-      return@synchronized
-    }
-    tamperGraceUntilElapsed = parts[0].toLongOrNull() ?: 0L
-    tamperGraceBootCount = parts[1].toIntOrNull() ?: -1
-  }
-
-  // endregion
 }
