@@ -18,10 +18,18 @@ object HabitGuard {
   private const val TAG = "HabitGuard"
   private const val HOME_FALLBACK_DELAY_MS = 1_200L
   /**
-   * Escape pulses for a tamper block: each one fires Back twice then Home, so a fragment
-   * transition that swallows the first Back cannot leave Settings in front.
+   * Staggered escape steps for a tamper block. Back must run before Home so MIUI's
+   * "Force stop?" confirmation dialog (and Settings itself) actually closes instead of
+   * being backgrounded into Recents while still open.
    */
-  private val TAMPER_PULSE_DELAYS_MS = longArrayOf(0L, 35L, 80L, 150L, 260L)
+  private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
+    0L to AccessibilityService.GLOBAL_ACTION_BACK,
+    35L to AccessibilityService.GLOBAL_ACTION_HOME,
+    80L to AccessibilityService.GLOBAL_ACTION_BACK,
+    120L to AccessibilityService.GLOBAL_ACTION_HOME,
+    180L to AccessibilityService.GLOBAL_ACTION_BACK,
+    220L to AccessibilityService.GLOBAL_ACTION_HOME
+  )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
@@ -363,14 +371,26 @@ object HabitGuard {
         )
       }
 
-      // SECOND: Back twice then Home, repeated four times. HyperOS slides the fragment in
-      // over ~250 ms and can swallow a single Back, and the last Home makes sure Settings
-      // is out of the foreground even if every Back was lost.
-      TAMPER_PULSE_DELAYS_MS.forEach { delay ->
+      // SECOND: staggered Back → Home steps. Back fires first so the "Force stop?"
+      // confirmation dialog is dismissed before Home backgrounds Settings; firing them in
+      // the same 0 ms frame left the modal dialog open in Recents, where it could be
+      // confirmed with an instant OK tap on re-entry. Repeated steps cover HyperOS's
+      // ~250 ms fragment transition, which can swallow a single Back.
+      val fireStep: (Int) -> Unit = { action ->
+        val liveService = service
+        if (liveService != null) {
+          try {
+            liveService.performGlobalAction(action)
+          } catch (error: Throwable) {
+            Log.w(TAG, "Tamper escape action failed: ${error.message}")
+          }
+        }
+      }
+      TAMPER_ESCAPE_STEPS.forEach { (delay, action) ->
         if (delay <= 0L) {
-          tamperEscapePulse()
+          fireStep(action)
         } else {
-          mainHandler.postDelayed({ tamperEscapePulse() }, delay)
+          mainHandler.postDelayed({ fireStep(action) }, delay)
         }
       }
     }
@@ -378,17 +398,6 @@ object HabitGuard {
 
   private fun runOnMain(block: () -> Unit) {
     if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post { block() }
-  }
-
-  private fun tamperEscapePulse() {
-    val currentService = service ?: return
-    try {
-      currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-      currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-      currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-    } catch (error: Throwable) {
-      Log.w(TAG, "Tamper escape action failed: ${error.message}")
-    }
   }
 
   private fun showBlockScreen(
