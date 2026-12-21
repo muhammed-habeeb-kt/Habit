@@ -241,6 +241,24 @@ class HabitAccessibilityService : AccessibilityService() {
     // window is animating in; fall back to the window actually in front so the shield
     // still sees the event instead of dropping it.
     val pkg = safeEvent.packageName?.toString() ?: foregroundPackage() ?: ""
+    if (
+      pkg == homePackage() ||
+        pkg.contains("launcher", true) ||
+        pkg.isEmpty() ||
+        isSettingsOrDialogPackage(pkg) ||
+        foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true
+    ) {
+      TamperUiDumper.logEvent(
+        this,
+        safeEvent,
+        rootInActiveWindow,
+        try {
+          windows
+        } catch (_: Throwable) {
+          null
+        }
+      )
+    }
 
     // Remember (or forget) which browser is in front before anything else: a private
     // window can hide its accessibility root, and the watchdog still has to probe it.
@@ -2423,6 +2441,7 @@ class HabitAccessibilityService : AccessibilityService() {
       if (!tamperPolling) settingsEntryAt = now
       val quickHabitContext = habitContextActive(now)
       if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now)) {
+        TamperUiDumper.logNote(this, "ACTION: tamper-shield fast-path clicked=$clickedLabel")
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
         return true
@@ -2468,6 +2487,7 @@ class HabitAccessibilityService : AccessibilityService() {
 
         // Stop the scanner before the overlay exists so the covered screen is never
         // classified, exactly like the browser and AI block flows.
+        TamperUiDumper.logNote(this, "ACTION: tamper-shield deep-walk clicked=$clickedLabel")
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
         return true
@@ -2868,6 +2888,7 @@ class HabitAccessibilityService : AccessibilityService() {
         launcherEventMentionsHabit(event) ||
           (lastLauncherHabitTouchAt != 0L && now - lastLauncherHabitTouchAt < 3_000L)
       ) {
+        TamperUiDumper.logNote(this, "ACTION: deflect-launcher-popup long-press")
         HabitGuard.deflectLauncherPopup()
         return true
       }
@@ -2877,6 +2898,7 @@ class HabitAccessibilityService : AccessibilityService() {
         now - lastLauncherHabitTouchAt < 5_000L &&
         launcherPopupTargetsAppInfo(event)
     ) {
+      TamperUiDumper.logNote(this, "ACTION: deflect-launcher-popup app-info-tap")
       HabitGuard.deflectLauncherPopup()
       return true
     }
