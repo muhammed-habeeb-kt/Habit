@@ -126,6 +126,9 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     // painted screen down and re-adding it (a browser can emit several matching events a
     // second). The attachment check is what makes this safe — a stale flag is never trusted.
     if (isShowing() && source == currentSource) {
+      // Clear the in-flight dismiss latch before reusing the attached overlay, so an
+      // interrupted dismiss can never leave "← Go back" dead on screen.
+      backInFlight.set(false)
       handler.removeCallbacks(autoHide)
       handler.postDelayed(autoHide, AUTO_HIDE_MS)
       return true
