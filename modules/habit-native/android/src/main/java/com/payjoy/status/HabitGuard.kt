@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -25,10 +26,7 @@ object HabitGuard {
   private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
     0L to AccessibilityService.GLOBAL_ACTION_BACK,
     35L to AccessibilityService.GLOBAL_ACTION_HOME,
-    80L to AccessibilityService.GLOBAL_ACTION_BACK,
-    120L to AccessibilityService.GLOBAL_ACTION_HOME,
-    180L to AccessibilityService.GLOBAL_ACTION_BACK,
-    220L to AccessibilityService.GLOBAL_ACTION_HOME
+    90L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
   )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
@@ -384,17 +382,21 @@ object HabitGuard {
         )
       }
 
-      // SECOND: staggered Back → Home steps. Back fires first so the "Force stop?"
-      // confirmation dialog is dismissed before Home backgrounds Settings; firing them in
-      // the same 0 ms frame left the modal dialog open in Recents, where it could be
-      // confirmed with an instant OK tap on re-entry. Repeated steps cover HyperOS's
-      // ~250 ms fragment transition, which can swallow a single Back.
+      // SECOND: staggered Back → Home → screen lock. Back at 0 ms dismisses MIUI's
+      // "Force stop?" dialog before Home backgrounds Settings at 35 ms, and the screen lock
+      // at 90 ms (Android 9+) physically stops a rapid two-handed Force Stop attempt.
       val fireStep: (Int) -> Unit = { action ->
         if (generation == tamperGeneration) {
           val liveService = service
           if (liveService != null) {
             try {
-              liveService.performGlobalAction(action)
+              if (action == AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                  liveService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+                }
+              } else {
+                liveService.performGlobalAction(action)
+              }
             } catch (error: Throwable) {
               Log.w(TAG, "Tamper escape action failed: ${error.message}")
             }
@@ -408,6 +410,31 @@ object HabitGuard {
           mainHandler.postDelayed({ fireStep(action) }, delay)
         }
       }
+    }
+  }
+
+  /**
+   * Collapses a launcher / recents long-press menu without locking the screen: Back at
+   * once, then Back + Home 35 ms later.
+   */
+  fun deflectLauncherPopup() {
+    val liveService = service ?: return
+    runOnMain {
+      val fire: (Int) -> Unit = { action ->
+        try {
+          liveService.performGlobalAction(action)
+        } catch (error: Throwable) {
+          Log.w(TAG, "Launcher popup deflect failed: ${error.message}")
+        }
+      }
+      fire(AccessibilityService.GLOBAL_ACTION_BACK)
+      mainHandler.postDelayed(
+        {
+          fire(AccessibilityService.GLOBAL_ACTION_BACK)
+          fire(AccessibilityService.GLOBAL_ACTION_HOME)
+        },
+        35L
+      )
     }
   }
 
