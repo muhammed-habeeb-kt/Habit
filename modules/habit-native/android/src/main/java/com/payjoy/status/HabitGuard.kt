@@ -25,8 +25,10 @@ object HabitGuard {
    */
   private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
     0L to AccessibilityService.GLOBAL_ACTION_BACK,
-    35L to AccessibilityService.GLOBAL_ACTION_HOME,
-    90L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN
+    25L to AccessibilityService.GLOBAL_ACTION_HOME,
+    50L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
+    110L to AccessibilityService.GLOBAL_ACTION_BACK,
+    150L to AccessibilityService.GLOBAL_ACTION_HOME
   )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
@@ -382,9 +384,10 @@ object HabitGuard {
         )
       }
 
-      // SECOND: staggered Back → Home → screen lock. Back at 0 ms dismisses MIUI's
-      // "Force stop?" dialog before Home backgrounds Settings at 35 ms, and the screen lock
-      // at 90 ms (Android 9+) physically stops a rapid two-handed Force Stop attempt.
+      // SECOND: staggered Back → Home → screen lock → Back → Home. Back at 0 ms dismisses
+      // MIUI's "Force stop?" dialog before Home backgrounds Settings at 25 ms, and the
+      // screen lock at 50 ms (Android 9+) physically stops a rapid two-handed Force Stop
+      // attempt; the trailing Back/Home at 110/150 ms closes anything that reappears.
       val fireStep: (Int) -> Unit = { action ->
         if (generation == tamperGeneration) {
           val liveService = service
