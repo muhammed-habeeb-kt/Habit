@@ -77,8 +77,10 @@ class HabitAccessibilityService : AccessibilityService() {
   private var tamperPolling = false
   private var tamperFollowUpsScheduled = false
   private var lastDeepTamperWalkAt = 0L
-  /** When the launcher last saw a long-press on Habit's icon; arms the popup deflection. */
-  @Volatile private var lastLauncherHabitLongPressAt = 0L
+  /** When Settings entry began; the deep node walk waits out the first 150 ms. */
+  private var settingsEntryAt = 0L
+  /** When the launcher last saw a touch on Habit's icon; arms the popup deflection. */
+  @Volatile private var lastLauncherHabitTouchAt = 0L
   /**
    * True while the open Settings page belongs to Habit (its App info / Storage screen), so a
    * destructive tap or a dialog there can be told apart from another app's settings.
@@ -2343,6 +2345,7 @@ class HabitAccessibilityService : AccessibilityService() {
       return
     }
     if (!tamperPolling) {
+      settingsEntryAt = SystemClock.elapsedRealtime()
       tamperPolling = true
       tamperHandler.post(tamperPoll)
     }
@@ -2417,6 +2420,7 @@ class HabitAccessibilityService : AccessibilityService() {
       // App info / Storage page are caught the instant they render.
       val ownPackage = packageName
       val now = SystemClock.elapsedRealtime()
+      if (!tamperPolling) settingsEntryAt = now
       val quickHabitContext = habitContextActive(now)
       if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now)) {
         AiVisualScanner.stop()
@@ -2424,9 +2428,11 @@ class HabitAccessibilityService : AccessibilityService() {
         return true
       }
 
-      // The deep 2 500-node walk is expensive: only run it on real events or at most once
-      // every 250 ms, so the 35 ms poll stays cheap and never chokes the main thread while
-      // Settings animates the App info page open.
+      // The deep 2 500-node walk is expensive: skip it for the first 150 ms of Settings
+      // entry (unless the user actually tapped), so the 15/35/60 ms fast-path polls stay
+      // under 3 ms while the App info page animates open. After that it runs on real events
+      // or at most once every 250 ms.
+      if (now - settingsEntryAt < SETTINGS_ENTRY_FAST_MS && !clicked) return false
       val deepWalk = event != null || now - lastDeepTamperWalkAt >= TAMPER_DEEP_WALK_INTERVAL_MS
       if (!deepWalk) return false
       lastDeepTamperWalkAt = now
@@ -2543,7 +2549,10 @@ class HabitAccessibilityService : AccessibilityService() {
       }
       if (
         strictLock && mentionsHabit &&
-          (tamperRootHasText(root, "Force stop") || tamperRootHasText(root, "Clear data"))
+          (tamperRootHasText(root, "Force stop") ||
+            tamperRootHasText(root, "Clear data") ||
+            tamperRootHasText(root, "App info") ||
+            tamperRootHasText(root, "Storage"))
       ) return true
       if (!activeHabitContext) continue
       for (needle in confirm) {
@@ -2836,29 +2845,37 @@ class HabitAccessibilityService : AccessibilityService() {
 
   /**
    * Collapses the launcher / recents long-press menu that would offer Habit's "App info"
-   * or "Uninstall" shortcut. Reads only the event labels and the source node with at most
-   * two parents and its direct children: no tree walk, no IPC beyond that. A plain tap on
-   * Habit's icon never matches, and nothing runs unless the tamper shield is active.
+   * or "Uninstall" shortcut. A tap on Habit's icon records the touch, the following long
+   * press or popup action deflects immediately; a normal tap is never blocked and nothing
+   * runs unless the tamper shield is active.
    */
   private fun handleLauncherHabitLongPress(event: AccessibilityEvent, pkg: String): Boolean {
+    if (pkg == packageName) {
+      lastLauncherHabitTouchAt = 0L
+      return false
+    }
     if (!HabitGuard.tamperShieldActive(this)) return false
     val home = homePackage()
     val isLauncher = (home != null && pkg == home) || pkg.contains("launcher", true)
     if (!isLauncher) return false
     val now = SystemClock.elapsedRealtime()
-    val labels = lightEventLabels(event)
-    if (
-      event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED &&
-        labels.contains("habit", ignoreCase = true)
-    ) {
-      lastLauncherHabitLongPressAt = now
-      HabitGuard.deflectLauncherPopup()
-      return true
+    if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+      if (launcherEventMentionsHabit(event)) lastLauncherHabitTouchAt = now
+      return false
+    }
+    if (event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+      if (
+        launcherEventMentionsHabit(event) ||
+          (lastLauncherHabitTouchAt != 0L && now - lastLauncherHabitTouchAt < 3_000L)
+      ) {
+        HabitGuard.deflectLauncherPopup()
+        return true
+      }
     }
     if (
-      lastLauncherHabitLongPressAt != 0L &&
-        now - lastLauncherHabitLongPressAt < 4_000L &&
-        mentionsLauncherPopupAction(labels)
+      lastLauncherHabitTouchAt != 0L &&
+        now - lastLauncherHabitTouchAt < 5_000L &&
+        launcherPopupTargetsAppInfo(event)
     ) {
       HabitGuard.deflectLauncherPopup()
       return true
@@ -2866,71 +2883,108 @@ class HabitAccessibilityService : AccessibilityService() {
     return false
   }
 
-  private fun lightEventLabels(event: AccessibilityEvent): String {
-    val sb = StringBuilder()
-    for (raw in event.text) {
-      if (raw != null) sb.append(' ').append(raw)
+  private fun launcherEventMentionsHabit(event: AccessibilityEvent): Boolean =
+    launcherEventMatches(event, arrayOf("habit"), descendDepth = 4, maxNodes = 25)
+
+  private fun launcherPopupTargetsAppInfo(event: AccessibilityEvent): Boolean =
+    launcherEventMatches(
+      event,
+      arrayOf("app info", "uninstall", "delete", "remove"),
+      descendDepth = 3,
+      maxNodes = 25
+    )
+
+  /** Searches the event text/description and a small bounded walk around its source. */
+  private fun launcherEventMatches(
+    event: AccessibilityEvent,
+    needles: Array<String>,
+    descendDepth: Int,
+    maxNodes: Int
+  ): Boolean {
+    val eventLabels = StringBuilder()
+    try {
+      event.text?.forEach { raw -> if (!raw.isNullOrEmpty()) eventLabels.append(' ').append(raw) }
+    } catch (_: Throwable) {
+      // A recycled event is simply skipped.
     }
-    val desc = try {
-      event.contentDescription
-    } catch (error: Throwable) {
-      null
+    try {
+      event.contentDescription?.let { eventLabels.append(' ').append(it) }
+    } catch (_: Throwable) {
+      // A sealed event has no contentDescription.
     }
-    if (desc != null) sb.append(' ').append(desc)
-    val node = try {
+    if (launcherLabelsMatch(eventLabels.toString(), needles)) return true
+    val source = try {
       event.source
-    } catch (error: Throwable) {
+    } catch (_: Throwable) {
+      null
+    } ?: return false
+    val budget = intArrayOf(maxNodes)
+    if (launcherSubtreeMatches(source, needles, 0, descendDepth, budget)) return true
+    var parent = try {
+      source.parent
+    } catch (_: Throwable) {
       null
     }
-    if (node != null) {
-      appendNodeLabels(sb, node)
-      var parent = try {
-        node.parent
-      } catch (error: Throwable) {
+    var level = 0
+    while (parent != null && level < 3) {
+      if (launcherNodeMatches(parent, needles)) return true
+      parent = try {
+        parent.parent
+      } catch (_: Throwable) {
         null
       }
-      var level = 0
-      while (parent != null && level < 2) {
-        appendNodeLabels(sb, parent)
-        parent = try {
-          parent.parent
-        } catch (error: Throwable) {
-          null
-        }
-        level++
-      }
-      val childCount = try {
-        node.childCount
-      } catch (error: Throwable) {
-        0
-      }
-      for (i in 0 until minOf(childCount, 8)) {
-        val child = try {
-          node.getChild(i)
-        } catch (error: Throwable) {
-          null
-        }
-        if (child != null) appendNodeLabels(sb, child)
-      }
+      level++
     }
-    return sb.toString()
+    return false
   }
 
-  private fun appendNodeLabels(sb: StringBuilder, node: AccessibilityNodeInfo) {
-    try {
-      node.text?.let { sb.append(' ').append(it) }
-      node.contentDescription?.let { sb.append(' ').append(it) }
-    } catch (error: Throwable) {
-      // A recycled node is simply skipped.
+  private fun launcherSubtreeMatches(
+    node: AccessibilityNodeInfo,
+    needles: Array<String>,
+    depth: Int,
+    maxDepth: Int,
+    budget: IntArray
+  ): Boolean {
+    if (budget[0] <= 0 || depth > maxDepth) return false
+    budget[0] -= 1
+    if (launcherNodeMatches(node, needles)) return true
+    val childCount = try {
+      node.childCount
+    } catch (_: Throwable) {
+      0
     }
+    for (index in 0 until childCount) {
+      val child = try {
+        node.getChild(index)
+      } catch (_: Throwable) {
+        null
+      } ?: continue
+      if (launcherSubtreeMatches(child, needles, depth + 1, maxDepth, budget)) return true
+    }
+    return false
   }
 
-  private fun mentionsLauncherPopupAction(labels: String): Boolean {
+  private fun launcherNodeMatches(node: AccessibilityNodeInfo, needles: Array<String>): Boolean {
+    val text = try {
+      node.text?.toString()
+    } catch (_: Throwable) {
+      null
+    }
+    val desc = try {
+      node.contentDescription?.toString()
+    } catch (_: Throwable) {
+      null
+    }
+    val labels = (text ?: "") + " " + (desc ?: "")
+    return launcherLabelsMatch(labels, needles)
+  }
+
+  private fun launcherLabelsMatch(labels: String, needles: Array<String>): Boolean {
     if (labels.isEmpty()) return false
-    return labels.contains("app info", ignoreCase = true) ||
-      labels.contains("uninstall", ignoreCase = true) ||
-      labels.contains("delete", ignoreCase = true) ||
-      labels.contains("remove", ignoreCase = true)
+    for (needle in needles) {
+      if (labels.contains(needle, ignoreCase = true)) return true
+    }
+    return false
   }
 
   private fun homePackage(): String? {
@@ -3291,6 +3345,8 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val TAMPER_NODE_BUDGET = 2_500
     /** Minimum gap between deep walks while the 35 ms poll runs (events always walk). */
     private const val TAMPER_DEEP_WALK_INTERVAL_MS = 250L
+    /** The first 150 ms of Settings entry stay on the <3 ms fast path unless clicked. */
+    private const val SETTINGS_ENTRY_FAST_MS = 150L
     private const val TAMPER_MAX_DEPTH = 60
     private const val TAMPER_MAX_TEXT = 60_000
     /** Levels above the tapped control that are read as its row. */
