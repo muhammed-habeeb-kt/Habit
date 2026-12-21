@@ -1095,6 +1095,12 @@ class HabitAccessibilityService : AccessibilityService() {
     }
   }
 
+  /** True while the keyguard is showing or the screen is not interactive. */
+  private fun isDeviceLocked(): Boolean {
+    return (getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager)
+      ?.isKeyguardLocked == true || !screenInteractive()
+  }
+
   /** True when [start] or any ancestor is a webpage view, never native browser chrome. */
   private fun insideWebView(start: AccessibilityNodeInfo): Boolean {
     var node: AccessibilityNodeInfo? = start
@@ -2330,6 +2336,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * there is no polling cost anywhere else.
    */
   private fun tamperTick(): Boolean {
+    if (isDeviceLocked() || HabitGuard.isBlockScreenShowing()) return false
     if (!HabitGuard.tamperShieldActive(this)) return false
     if (!settingsInFront()) return false
     scanTamperWindows(null)
@@ -2403,6 +2410,7 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun scanTamperWindows(event: AccessibilityEvent?): Boolean {
     return try {
+      if (isDeviceLocked() || HabitGuard.isBlockScreenShowing()) return false
       if (!HabitGuard.tamperShieldActive(this)) return false
 
       val clicked = event?.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
@@ -2930,8 +2938,11 @@ class HabitAccessibilityService : AccessibilityService() {
           gap in -80..250
         }
         if (adjacent) {
-          HabitGuard.deflectLauncherPopup()
-          return true
+          if (!isDeviceLocked() && !HabitGuard.isBlockScreenShowing()) {
+            HabitGuard.deflectLauncherPopup()
+            return true
+          }
+          return false
         }
       }
     }
@@ -2957,8 +2968,11 @@ class HabitAccessibilityService : AccessibilityService() {
         launcherEventMentionsHabit(event) ||
           (lastLauncherHabitTouchAt != 0L && now - lastLauncherHabitTouchAt < 3_000L)
       ) {
-        HabitGuard.deflectLauncherPopup()
-        return true
+        if (!isDeviceLocked() && !HabitGuard.isBlockScreenShowing()) {
+          HabitGuard.deflectLauncherPopup()
+          return true
+        }
+        return false
       }
     }
     if (
@@ -2966,8 +2980,11 @@ class HabitAccessibilityService : AccessibilityService() {
         now - lastLauncherHabitTouchAt < 5_000L &&
         launcherPopupTargetsAppInfo(event)
     ) {
-      HabitGuard.deflectLauncherPopup()
-      return true
+      if (!isDeviceLocked() && !HabitGuard.isBlockScreenShowing()) {
+        HabitGuard.deflectLauncherPopup()
+        return true
+      }
+      return false
     }
     return false
   }
