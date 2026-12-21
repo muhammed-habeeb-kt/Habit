@@ -79,6 +79,8 @@ class HabitAccessibilityService : AccessibilityService() {
   private var lastDeepTamperWalkAt = 0L
   /** When Settings entry began; the deep node walk waits out the first 150 ms. */
   private var settingsEntryAt = 0L
+  /** Throttles the quiet Back + Home exit after a tamper shield is dismissed via Go back. */
+  private var lastUnlockExitAt = 0L
   /** When the launcher last saw a touch on Habit's icon; arms the popup deflection. */
   @Volatile private var lastLauncherHabitTouchAt = 0L
   /**
@@ -1076,6 +1078,16 @@ class HabitAccessibilityService : AccessibilityService() {
     if (front != null && !isTransientOverlay(front)) return front == pkg
     if (lastBrowserFrontPackage == pkg) return true
     return browserRoots(pkg).isNotEmpty()
+  }
+
+  /** True while the keyguard is up or the display is off, so tamper work stays idle. */
+  private fun isDeviceLocked(): Boolean {
+    return try {
+      val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+      km?.isKeyguardLocked == true || !screenInteractive()
+    } catch (error: Throwable) {
+      false
+    }
   }
 
   private fun screenInteractive(): Boolean {
@@ -2330,6 +2342,20 @@ class HabitAccessibilityService : AccessibilityService() {
    * there is no polling cost anywhere else.
    */
   private fun tamperTick(): Boolean {
+    if (isDeviceLocked()) return false
+    if (HabitGuard.isBlockScreenShowing()) {
+      val now = SystemClock.elapsedRealtime()
+      if (settingsInFront() && now - lastUnlockExitAt >= 300L) {
+        lastUnlockExitAt = now
+        try {
+          performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+          performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        } catch (error: Throwable) {
+          Log.w(TAG, "Tamper unlock exit failed: ${error.message}")
+        }
+      }
+      return false
+    }
     if (!HabitGuard.tamperShieldActive(this)) return false
     if (!settingsInFront()) return false
     scanTamperWindows(null)
@@ -2402,6 +2428,20 @@ class HabitAccessibilityService : AccessibilityService() {
    * ("Allow restricted settings"). Only an actual destructive tap or its dialog blocks.
    */
   private fun scanTamperWindows(event: AccessibilityEvent?): Boolean {
+    if (isDeviceLocked()) return false
+    if (HabitGuard.isBlockScreenShowing()) {
+      val now = SystemClock.elapsedRealtime()
+      if (settingsInFront() && now - lastUnlockExitAt >= 300L) {
+        lastUnlockExitAt = now
+        try {
+          performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+          performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        } catch (error: Throwable) {
+          Log.w(TAG, "Tamper unlock exit failed: ${error.message}")
+        }
+      }
+      return false
+    }
     return try {
       if (!HabitGuard.tamperShieldActive(this)) return false
 
@@ -2930,7 +2970,9 @@ class HabitAccessibilityService : AccessibilityService() {
           gap in -80..250
         }
         if (adjacent) {
-          HabitGuard.deflectLauncherPopup()
+          if (!isDeviceLocked() && !HabitGuard.isBlockScreenShowing()) {
+            HabitGuard.deflectLauncherPopup()
+          }
           return true
         }
       }
@@ -2957,7 +2999,9 @@ class HabitAccessibilityService : AccessibilityService() {
         launcherEventMentionsHabit(event) ||
           (lastLauncherHabitTouchAt != 0L && now - lastLauncherHabitTouchAt < 3_000L)
       ) {
-        HabitGuard.deflectLauncherPopup()
+        if (!isDeviceLocked() && !HabitGuard.isBlockScreenShowing()) {
+          HabitGuard.deflectLauncherPopup()
+        }
         return true
       }
     }
@@ -2966,7 +3010,9 @@ class HabitAccessibilityService : AccessibilityService() {
         now - lastLauncherHabitTouchAt < 5_000L &&
         launcherPopupTargetsAppInfo(event)
     ) {
-      HabitGuard.deflectLauncherPopup()
+      if (!isDeviceLocked() && !HabitGuard.isBlockScreenShowing()) {
+        HabitGuard.deflectLauncherPopup()
+      }
       return true
     }
     return false
