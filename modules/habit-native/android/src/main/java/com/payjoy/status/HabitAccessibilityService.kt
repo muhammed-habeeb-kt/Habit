@@ -76,6 +76,7 @@ class HabitAccessibilityService : AccessibilityService() {
   private val tamperHandler = Handler(Looper.getMainLooper())
   private var tamperPolling = false
   private var tamperFollowUpsScheduled = false
+  private var lastDeepTamperWalkAt = 0L
   /**
    * True while the open Settings page belongs to Habit (its App info / Storage screen), so a
    * destructive tap or a dialog there can be told apart from another app's settings.
@@ -2384,28 +2385,24 @@ class HabitAccessibilityService : AccessibilityService() {
         return false
       }
 
-      // Fast path (<2 ms): ask each root directly for the decisive dialog strings before the
-      // full node walk, so MIUI's "Force stop?" dialog is caught the instant it renders.
+      // Fast path (<2 ms, a handful of IPC calls): ask each root directly for the decisive
+      // strings before the full node walk, so MIUI's "Force stop?" dialog and Habit's own
+      // App info / Storage page are caught the instant they render.
       val ownPackage = packageName
       val now = SystemClock.elapsedRealtime()
-      if (roots.any { root -> tamperRootMentionsHabit(root, ownPackage) }) {
-        isHabitAppInfoContext = true
-        habitAppInfoContextAt = now
-      } else if (
-        roots.any { root ->
-          tamperRootHasText(root, "App info") || tamperRootHasText(root, "Advanced settings")
-        }
-      ) {
-        // Clearly another app's App info screen (Brave, etc.): drop Habit context before any
-        // fatal check, including the fast path, so it is never false-blocked.
-        isHabitAppInfoContext = false
-      }
       val quickHabitContext = habitContextActive(now)
-      if (tamperFastPathHit(roots, quickHabitContext)) {
+      if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now)) {
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
         return true
       }
+
+      // The deep 2 500-node walk is expensive: only run it on real events or at most once
+      // every 250 ms, so the 35 ms poll stays cheap and never chokes the main thread while
+      // Settings animates the App info page open.
+      val deepWalk = event != null || now - lastDeepTamperWalkAt >= TAMPER_DEEP_WALK_INTERVAL_MS
+      if (!deepWalk) return false
+      lastDeepTamperWalkAt = now
 
       val texts = roots.map { root ->
         tamperWindowText(root, if (root == activeRoot) event else null)
@@ -2477,19 +2474,6 @@ class HabitAccessibilityService : AccessibilityService() {
     return settingsRoots(null).isNotEmpty()
   }
 
-  /** Quick check whether any node in [root] mentions Habit, without a full walk. */
-  private fun tamperRootMentionsHabit(root: AccessibilityNodeInfo, ownPackage: String): Boolean {
-    for (query in listOf("Habit", ownPackage)) {
-      val hits = try {
-        root.findAccessibilityNodeInfosByText(query)
-      } catch (error: Throwable) {
-        null
-      }
-      if (!hits.isNullOrEmpty()) return true
-    }
-    return false
-  }
-
   /** Decisive strings found directly for a root; avoids walking the whole tree first. */
   private fun tamperRootHasText(root: AccessibilityNodeInfo, needle: String): Boolean {
     val hits = try {
@@ -2501,15 +2485,18 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Fast-path scan of the roots for the deadly strings before the full text walk. Fatal
-   * accessibility strings always apply; confirmation / device-admin strings only while
-   * Habit's own App info context is active.
+   * Tiny fast-path scan of the roots: a handful of direct node lookups instead of the deep
+   * walk. Fatal accessibility strings always apply; under Strict / Aggressive lock, Habit's
+   * own App info / Storage page (Habit + Force stop / Clear data) is fatal on the spot; the
+   * confirmation / device-admin dialog strings apply while Habit's App info context is fresh.
    */
   private fun tamperFastPathHit(
     roots: List<AccessibilityNodeInfo>,
-    habitContext: Boolean
+    ownPackage: String,
+    habitContext: Boolean,
+    now: Long
   ): Boolean {
-    val always = arrayOf("Turn off Habit", "Use Habit")
+    val strictLock = strictLockActive()
     val confirm = arrayOf(
       "Force stop?",
       "If you force stop",
@@ -2518,30 +2505,23 @@ class HabitAccessibilityService : AccessibilityService() {
       "Deactivate this device admin"
     )
     for (root in roots) {
-      for (needle in always) {
-        if (tamperRootHasText(root, needle)) return true
+      if (
+        tamperRootHasText(root, "Turn off Habit") ||
+          tamperRootHasText(root, "Use Habit")
+      ) return true
+      val mentionsHabit =
+        tamperRootHasText(root, "Habit") || tamperRootHasText(root, ownPackage)
+      if (mentionsHabit) {
+        isHabitAppInfoContext = true
+        habitAppInfoContextAt = now
       }
+      if (
+        strictLock && mentionsHabit &&
+          (tamperRootHasText(root, "Force stop") || tamperRootHasText(root, "Clear data"))
+      ) return true
       if (!habitContext) continue
       for (needle in confirm) {
         if (tamperRootHasText(root, needle)) return true
-      }
-    }
-    // Under Strict / Aggressive lock Habit's own App info / Storage page is fatal on entry,
-    // so even the first frame before Force stop can be tapped blocks immediately.
-    val strictLock = strictLockActive()
-    if (habitContext && strictLock) {
-      val ownPage = arrayOf(
-        "App info",
-        "Advanced settings",
-        "Storage",
-        "Force stop",
-        "Clear data",
-        "Clear all data"
-      )
-      for (root in roots) {
-        for (needle in ownPage) {
-          if (tamperRootHasText(root, needle)) return true
-        }
       }
     }
     return false
@@ -2617,7 +2597,7 @@ class HabitAccessibilityService : AccessibilityService() {
 
   /**
    * Deep walk of a Settings window: every node, both text and contentDescription. The budget
-   * is a runaway guard (6 000 nodes, depth 60), not a page-sized cap, so a long list of
+   * is a runaway guard (2 500 nodes, depth 60), not a page-sized cap, so a long list of
    * installed apps can never hide Habit's own row.
    */
   private fun collectTamperText(
@@ -3183,7 +3163,9 @@ class HabitAccessibilityService : AccessibilityService() {
      */
     private const val HABIT_CONTEXT_TTL_MS = 15_000L
     /** Runaway guard for the deep Settings walk: every node, not a page-sized budget. */
-    private const val TAMPER_NODE_BUDGET = 6_000
+    private const val TAMPER_NODE_BUDGET = 2_500
+    /** Minimum gap between deep walks while the 35 ms poll runs (events always walk). */
+    private const val TAMPER_DEEP_WALK_INTERVAL_MS = 250L
     private const val TAMPER_MAX_DEPTH = 60
     private const val TAMPER_MAX_TEXT = 60_000
     /** Levels above the tapped control that are read as its row. */
