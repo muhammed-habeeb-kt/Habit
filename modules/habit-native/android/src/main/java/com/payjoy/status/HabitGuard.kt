@@ -1,6 +1,7 @@
 package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -33,6 +34,10 @@ object HabitGuard {
   )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
+  /** At most one screen lock per 10 s: an unlocked device must never loop-lock. */
+  private const val LOCK_SCREEN_COOLDOWN_MS = 10_000L
+  /** Grace after leaving a tamper shield so "← Go back" cannot re-trigger while Home animates. */
+  private const val TAMPER_DISMISS_GRACE_MS = 450L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
   /**
    * The page a blocked browser tab is overwritten with.
@@ -71,6 +76,10 @@ object HabitGuard {
   @Volatile private var service: HabitAccessibilityService? = null
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
+  @Volatile private var lastLockScreenAt = 0L
+  @Volatile private var postTamperGraceUntil = 0L
+  /** True while the current block overlay belongs to the tamper shield. */
+  @Volatile private var activeOverlayIsTamper = false
   @Volatile private var lastIncognitoAt = 0L
   @Volatile private var lastBrowserBlockAt = 0L
   @Volatile private var lastAiBlockAt = 0L
@@ -343,8 +352,13 @@ object HabitGuard {
    */
   fun onTamperDetected(context: Context) {
     val now = SystemClock.elapsedRealtime()
-    if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS && isBlockScreenShowing()) return
+    // Never re-kick or re-lock while the shield is already covering the screen or actively
+    // dismissing, while the device is locked, or right after leaving a tamper shield.
+    if (isBlockScreenShowing() || dismissing) return
+    if (isDeviceLocked(context)) return
+    if (now < postTamperGraceUntil) return
     if (!tamperShieldActive(context)) return
+    if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS) return
     lastTamperAt = now
 
     val total = HabitStore.registerAttempt(context, TAMPER_ATTEMPT_KEY)
@@ -368,6 +382,7 @@ object HabitGuard {
       // from the older kick is a no-op.
       mainHandler.removeCallbacks(hideAfterDismiss)
       dismissing = false
+      activeOverlayIsTamper = true
       val generation = ++tamperGeneration
       // FIRST, at 0 ms: the full-screen opaque shield. It is the front window and swallows
       // touch, so the accessibility switch / "Turn off" button is physically unreachable
@@ -397,7 +412,12 @@ object HabitGuard {
           if (liveService != null) {
             try {
               if (action == AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val elapsed = SystemClock.elapsedRealtime()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                  !isDeviceLocked(liveService) &&
+                  elapsed - lastLockScreenAt >= LOCK_SCREEN_COOLDOWN_MS
+                ) {
+                  lastLockScreenAt = elapsed
                   liveService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
                 }
               } else {
@@ -459,6 +479,7 @@ object HabitGuard {
     AiVisualScanner.onOverlayShown()
     mainHandler.removeCallbacks(hideAfterDismiss)
     dismissing = false
+    activeOverlayIsTamper = false
     blockedPackageHint = if (source.isAi) packageHint else null
     val currentService = service ?: run {
       AiVisualScanner.noteOverlayError("block screen skipped: accessibility service is not attached")
@@ -593,7 +614,9 @@ object HabitGuard {
     // kick can never fire after the user has exited the shield.
     tamperGeneration++
     dismissing = true
-    postDismissGraceUntil = SystemClock.elapsedRealtime() + POST_DISMISS_GRACE_MS
+    val now = SystemClock.elapsedRealtime()
+    postDismissGraceUntil = now + POST_DISMISS_GRACE_MS
+    if (activeOverlayIsTamper) postTamperGraceUntil = now + TAMPER_DISMISS_GRACE_MS
     AiVisualScanner.stop()
     StayFocusedBrowserEngine.urlText = SAFE_REDIRECT_URL
     try {
@@ -653,6 +676,16 @@ object HabitGuard {
       currentService.startActivity(intent)
     } catch (error: Throwable) {
       Log.w(TAG, "Launcher intent failed: ${error.message}")
+    }
+  }
+
+  /** True while the keyguard is up, so tamper kicks and screen locks stop while locked. */
+  private fun isDeviceLocked(context: Context): Boolean {
+    return try {
+      val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+      km?.isKeyguardLocked == true
+    } catch (error: Throwable) {
+      false
     }
   }
 
