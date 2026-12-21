@@ -74,6 +74,12 @@ object HabitGuard {
   @Volatile private var lastBrowserBlockAt = 0L
   @Volatile private var lastAiBlockAt = 0L
   @Volatile private var dismissing = false
+  /**
+   * Bumped by every tamper kick and by every dismiss: a delayed escape step from an older
+   * kick sees a stale generation and becomes a no-op, so it can never fire after the user
+   * already left Settings or after a newer shield took over.
+   */
+  @Volatile private var tamperGeneration = 0
   @Volatile private var postDismissGraceUntil = 0L
   /** Package of the app that was just blocked by the AI scanner, for window cleanup. */
   @Volatile private var blockedPackageHint: String? = null
@@ -355,6 +361,13 @@ object HabitGuard {
     // Runs inline when the shield was detected on the main thread (the 100 ms watch and the
     // event callback both are), so the shield really appears at 0 ms instead of one hop later.
     runOnMain {
+      // A kick landing within the 180 ms hide window of a previous "← Go back" must not
+      // have the new shield torn off when that old hideAfterDismiss fires: cancel it,
+      // clear the dismissing flag and bump the generation so every pending escape step
+      // from the older kick is a no-op.
+      mainHandler.removeCallbacks(hideAfterDismiss)
+      dismissing = false
+      val generation = ++tamperGeneration
       // FIRST, at 0 ms: the full-screen opaque shield. It is the front window and swallows
       // touch, so the accessibility switch / "Turn off" button is physically unreachable
       // from this same frame on.
@@ -377,12 +390,14 @@ object HabitGuard {
       // confirmed with an instant OK tap on re-entry. Repeated steps cover HyperOS's
       // ~250 ms fragment transition, which can swallow a single Back.
       val fireStep: (Int) -> Unit = { action ->
-        val liveService = service
-        if (liveService != null) {
-          try {
-            liveService.performGlobalAction(action)
-          } catch (error: Throwable) {
-            Log.w(TAG, "Tamper escape action failed: ${error.message}")
+        if (generation == tamperGeneration) {
+          val liveService = service
+          if (liveService != null) {
+            try {
+              liveService.performGlobalAction(action)
+            } catch (error: Throwable) {
+              Log.w(TAG, "Tamper escape action failed: ${error.message}")
+            }
           }
         }
       }
@@ -541,6 +556,9 @@ object HabitGuard {
    */
   fun dismissAndGoHome() {
     val currentService = service ?: return
+    // Invalidate any pending tamper escape step (180 ms / 220 ms Back/Home) so an older
+    // kick can never fire after the user has exited the shield.
+    tamperGeneration++
     dismissing = true
     postDismissGraceUntil = SystemClock.elapsedRealtime() + POST_DISMISS_GRACE_MS
     AiVisualScanner.stop()
