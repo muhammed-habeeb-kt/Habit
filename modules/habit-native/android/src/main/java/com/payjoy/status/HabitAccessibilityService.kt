@@ -241,24 +241,10 @@ class HabitAccessibilityService : AccessibilityService() {
     // window is animating in; fall back to the window actually in front so the shield
     // still sees the event instead of dropping it.
     val pkg = safeEvent.packageName?.toString() ?: foregroundPackage() ?: ""
-    if (
-      pkg == homePackage() ||
-        pkg.contains("launcher", true) ||
-        pkg.isEmpty() ||
-        isSettingsOrDialogPackage(pkg) ||
-        foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true
-    ) {
-      TamperUiDumper.logEvent(
-        this,
-        safeEvent,
-        rootInActiveWindow,
-        try {
-          windows
-        } catch (_: Throwable) {
-          null
-        }
-      )
-    }
+
+    // Instant Recents-menu deflection: MIUI's launcher popup ("App info" / "Uninstall")
+    // is caught the moment its Info row renders, before a tap can land on it.
+    if (deflectLauncherRecentsMenu(pkg)) return
 
     // Remember (or forget) which browser is in front before anything else: a private
     // window can hide its accessibility root, and the watchdog still has to probe it.
@@ -2441,7 +2427,6 @@ class HabitAccessibilityService : AccessibilityService() {
       if (!tamperPolling) settingsEntryAt = now
       val quickHabitContext = habitContextActive(now)
       if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now)) {
-        TamperUiDumper.logNote(this, "ACTION: tamper-shield fast-path clicked=$clickedLabel")
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
         return true
@@ -2487,7 +2472,6 @@ class HabitAccessibilityService : AccessibilityService() {
 
         // Stop the scanner before the overlay exists so the covered screen is never
         // classified, exactly like the browser and AI block flows.
-        TamperUiDumper.logNote(this, "ACTION: tamper-shield deep-walk clicked=$clickedLabel")
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
         return true
@@ -2869,6 +2853,91 @@ class HabitAccessibilityService : AccessibilityService() {
    * press or popup action deflects immediately; a normal tap is never blocked and nothing
    * runs unless the tamper shield is active.
    */
+  /**
+   * Detects MIUI Recents / launcher popup menu already showing its "App info" row next to
+   * Habit's card and collapses it before the user can tap it. Uses the verified ids from
+   * the on-device diagnostic dump: `com.miui.home:id/menu_item_info` and the Habit tile
+   * whose contentDescription starts with "Habit".
+   */
+  private fun deflectLauncherRecentsMenu(pkg: String): Boolean {
+    if (!HabitGuard.tamperShieldActive(this)) return false
+    val home = homePackage()
+    val isLauncher = pkg == home || pkg.isEmpty() || pkg.contains("launcher", true)
+    if (!isLauncher) return false
+    val root = try {
+      rootInActiveWindow
+    } catch (_: Throwable) {
+      null
+    } ?: return false
+    val rootPkg = try {
+      root.packageName?.toString()
+    } catch (_: Throwable) {
+      null
+    }
+    if (rootPkg != home) return false
+    val infoNodes = try {
+      root.findAccessibilityNodeInfosByViewId("com.miui.home:id/menu_item_info")
+    } catch (_: Throwable) {
+      null
+    }
+    if (infoNodes.isNullOrEmpty()) return false
+    val habitNodes = try {
+      root.findAccessibilityNodeInfosByText("Habit")
+    } catch (_: Throwable) {
+      null
+    }
+    if (habitNodes.isNullOrEmpty()) return false
+    val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+    for (info in infoNodes) {
+      val infoVisible = try {
+        info.isVisibleToUser
+      } catch (_: Throwable) {
+        false
+      }
+      if (!infoVisible) continue
+      val infoBounds = try {
+        Rect().also { info.getBoundsInScreen(it) }
+      } catch (_: Throwable) {
+        continue
+      }
+      for (habit in habitNodes) {
+        val habitVisible = try {
+          habit.isVisibleToUser
+        } catch (_: Throwable) {
+          false
+        }
+        if (!habitVisible) continue
+        val desc = try {
+          habit.contentDescription?.toString() ?: ""
+        } catch (_: Throwable) {
+          ""
+        }
+        if (!desc.trim().startsWith("Habit")) continue
+        val habitBounds = try {
+          Rect().also { habit.getBoundsInScreen(it) }
+        } catch (_: Throwable) {
+          continue
+        }
+        val overlapsVertically =
+          habitBounds.top < infoBounds.bottom && habitBounds.bottom > infoBounds.top
+        if (!overlapsVertically) continue
+        val habitCenterX = (habitBounds.left + habitBounds.right) / 2
+        val adjacent = if (habitCenterX < screenWidth / 2) {
+          val gap = infoBounds.left - habitBounds.right
+          gap in -80..250
+        } else {
+          val gap = habitBounds.left - infoBounds.right
+          gap in -80..250
+        }
+        if (adjacent) {
+          HabitGuard.deflectLauncherPopup()
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   private fun handleLauncherHabitLongPress(event: AccessibilityEvent, pkg: String): Boolean {
     if (pkg == packageName) {
       lastLauncherHabitTouchAt = 0L
@@ -2888,7 +2957,6 @@ class HabitAccessibilityService : AccessibilityService() {
         launcherEventMentionsHabit(event) ||
           (lastLauncherHabitTouchAt != 0L && now - lastLauncherHabitTouchAt < 3_000L)
       ) {
-        TamperUiDumper.logNote(this, "ACTION: deflect-launcher-popup long-press")
         HabitGuard.deflectLauncherPopup()
         return true
       }
@@ -2898,7 +2966,6 @@ class HabitAccessibilityService : AccessibilityService() {
         now - lastLauncherHabitTouchAt < 5_000L &&
         launcherPopupTargetsAppInfo(event)
     ) {
-      TamperUiDumper.logNote(this, "ACTION: deflect-launcher-popup app-info-tap")
       HabitGuard.deflectLauncherPopup()
       return true
     }
@@ -2911,7 +2978,7 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun launcherPopupTargetsAppInfo(event: AccessibilityEvent): Boolean =
     launcherEventMatches(
       event,
-      arrayOf("app info", "uninstall", "delete", "remove"),
+      arrayOf("app info", "info", "uninstall", "delete", "remove"),
       descendDepth = 3,
       maxNodes = 25
     )
@@ -3353,10 +3420,10 @@ class HabitAccessibilityService : AccessibilityService() {
       "secret_mode_badge"
     )
 
-    /** The continuous Settings poll: ~28 scans per second while Settings is in front. */
-    private const val TAMPER_POLL_MS = 35L
+    /** The continuous Settings poll: ~40 scans per second while Settings is in front. */
+    private const val TAMPER_POLL_MS = 25L
     /** Re-checks after every Settings event; HyperOS animates a fragment for ~250 ms. */
-    private val TAMPER_FOLLOW_UP_MS = longArrayOf(25L, 60L, 110L, 200L, 350L)
+    private val TAMPER_FOLLOW_UP_MS = longArrayOf(10L, 25L, 50L, 90L, 150L)
     /**
      * How long Habit's App info context survives a scan where no open window repeats the
      * app name (a confirmation dialog covering the page), before another app's settings get
