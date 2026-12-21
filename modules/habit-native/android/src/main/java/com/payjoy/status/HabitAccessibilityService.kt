@@ -232,7 +232,10 @@ class HabitAccessibilityService : AccessibilityService() {
     StayFocusedBrowserEngine.ensureRunning(this)
     ensureForegroundService()
 
-    val pkg = safeEvent.packageName?.toString() ?: return
+    // HyperOS drops packageName on some TYPE_WINDOWS_CHANGED events while a Settings
+    // window is animating in; fall back to the window actually in front so the shield
+    // still sees the event instead of dropping it.
+    val pkg = safeEvent.packageName?.toString() ?: foregroundPackage() ?: ""
 
     // Remember (or forget) which browser is in front before anything else: a private
     // window can hide its accessibility root, and the watchdog still has to probe it.
@@ -247,7 +250,7 @@ class HabitAccessibilityService : AccessibilityService() {
 
     // Any app that is not a browser is a safe place to prove the screenshot capability: a
     // browser may already be a private (secure) window, which can never prove anything.
-    if (!screenshotAccessWorks && pkg != packageName && !isBrowserPackage(pkg)) {
+    if (pkg.isNotEmpty() && !screenshotAccessWorks && pkg != packageName && !isBrowserPackage(pkg)) {
       proveScreenshotAccess("$pkg in front")
     }
 
@@ -260,8 +263,19 @@ class HabitAccessibilityService : AccessibilityService() {
     // An event can also be attributed to another package (SystemUI, the launcher) while a
     // Settings page is already in front, so the front window is checked on every event too;
     // the shield then arms from that window instead of waiting for a Settings event.
-    val settingsEvent = isSettingsOrDialogPackage(pkg)
-    if (settingsEvent || foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true) {
+    val settingsEvent = pkg.isNotEmpty() && isSettingsOrDialogPackage(pkg)
+    // App info can start rendering while rootInActiveWindow still reports com.miui.home:
+    // any Settings window already present in service.windows on a window transition is a
+    // reason to scan and arm the watch even when the event and front window say otherwise.
+    val settingsWindowEvent =
+      (safeEvent.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+        safeEvent.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) &&
+        settingsRoots(null).isNotEmpty()
+    if (
+      settingsEvent ||
+        (pkg.isNotEmpty() && foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true) ||
+        settingsWindowEvent
+    ) {
       if (scanTamperWindows(if (settingsEvent) safeEvent else null)) return
       armTamperWatch()
     }
@@ -281,6 +295,10 @@ class HabitAccessibilityService : AccessibilityService() {
         return
       }
     }
+
+    // An event with neither a package name nor a resolvable window in front is not tied to
+    // any app: the shield and private-tab checks above already ran, nothing below can use it.
+    if (pkg.isEmpty()) return
 
     // Watched apps and watched websites are guarded by the screenshot cascade, not by text
     // or URL scanning. Every event is offered to the router, not just a window-state change:
@@ -2462,12 +2480,9 @@ class HabitAccessibilityService : AccessibilityService() {
 
   /** True while a Settings package is really in front of the user. */
   private fun settingsInFront(): Boolean {
-    val rootPackage = try {
-      rootInActiveWindow?.packageName?.toString()
-    } catch (error: Throwable) {
-      null
-    }
-    if (rootPackage != null && rootPackage != packageName) return isSettingsOrDialogPackage(rootPackage)
+    // Use the real front window first: during a Settings launch animation rootInActiveWindow
+    // can still report com.miui.home, which used to kill tamperPoll mid-transition.
+    if (foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true) return true
     // Either Android hides the active root during a transition, or Habit's own BlockOverlay
     // is the active window over Settings; any Settings window still on screen keeps the watch
     // armed instead of dropping it.
@@ -2504,6 +2519,7 @@ class HabitAccessibilityService : AccessibilityService() {
       "Uninstall this app",
       "Deactivate this device admin"
     )
+    var activeHabitContext = habitContext
     for (root in roots) {
       if (
         tamperRootHasText(root, "Turn off Habit") ||
@@ -2512,6 +2528,7 @@ class HabitAccessibilityService : AccessibilityService() {
       val mentionsHabit =
         tamperRootHasText(root, "Habit") || tamperRootHasText(root, ownPackage)
       if (mentionsHabit) {
+        activeHabitContext = true
         isHabitAppInfoContext = true
         habitAppInfoContextAt = now
       }
@@ -2519,7 +2536,7 @@ class HabitAccessibilityService : AccessibilityService() {
         strictLock && mentionsHabit &&
           (tamperRootHasText(root, "Force stop") || tamperRootHasText(root, "Clear data"))
       ) return true
-      if (!habitContext) continue
+      if (!activeHabitContext) continue
       for (needle in confirm) {
         if (tamperRootHasText(root, needle)) return true
       }
