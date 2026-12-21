@@ -454,9 +454,22 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
 
   /** 64 dp circular badge: amber border, soft amber glow, shield with a lock inside. */
   private inner class ShieldBadgeView(context: Context) : View(context) {
-    private val glow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-      color = Color.argb(70, 251, 191, 36)
-      setShadowLayer(dpF(12f), 0f, 0f, Color.argb(190, 251, 191, 36))
+    // Hardware-accelerated glow: translucent ring strokes instead of a software shadow
+    // layer, so the shield paints in the same frame as the opaque overlay (<5 ms).
+    private val glowInner = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = dpF(4f)
+      color = Color.argb(80, 251, 191, 36)
+    }
+    private val glowMid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = dpF(3f)
+      color = Color.argb(52, 251, 191, 36)
+    }
+    private val glowOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeWidth = dpF(2f)
+      color = Color.argb(28, 251, 191, 36)
     }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AMBER_DEEP }
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -474,17 +487,14 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     private val shield = Path()
     private val shackle = RectF()
 
-    init {
-      // The glow is drawn with a blurred shadow layer, which needs software rendering.
-      setLayerType(LAYER_TYPE_SOFTWARE, null)
-    }
-
     override fun onDraw(canvas: Canvas) {
       val center = width / 2f
       val radius = center - dpF(10f)
       val diameter = radius * 2f
 
-      canvas.drawCircle(center, center, radius, glow)
+      canvas.drawCircle(center, center, radius + dpF(4f), glowOuter)
+      canvas.drawCircle(center, center, radius + dpF(2f), glowMid)
+      canvas.drawCircle(center, center, radius, glowInner)
       canvas.drawCircle(center, center, radius, fill)
       canvas.drawCircle(center, center, radius, ring)
 
