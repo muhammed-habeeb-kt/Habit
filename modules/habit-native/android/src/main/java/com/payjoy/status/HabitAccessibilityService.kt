@@ -77,6 +77,8 @@ class HabitAccessibilityService : AccessibilityService() {
   private var tamperPolling = false
   private var tamperFollowUpsScheduled = false
   private var lastDeepTamperWalkAt = 0L
+  /** When the launcher last saw a long-press on Habit's icon; arms the popup deflection. */
+  @Volatile private var lastLauncherHabitLongPressAt = 0L
   /**
    * True while the open Settings page belongs to Habit (its App info / Storage screen), so a
    * destructive tap or a dialog there can be told apart from another app's settings.
@@ -222,6 +224,7 @@ class HabitAccessibilityService : AccessibilityService() {
       AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
       AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
       AccessibilityEvent.TYPE_VIEW_CLICKED,
+      AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
       AccessibilityEvent.TYPE_VIEW_SCROLLED -> Unit
       else -> return
     }
@@ -253,6 +256,12 @@ class HabitAccessibilityService : AccessibilityService() {
     if (pkg.isNotEmpty() && !screenshotAccessWorks && pkg != packageName && !isBrowserPackage(pkg)) {
       proveScreenshotAccess("$pkg in front")
     }
+
+    // Launcher / Recents long-press deflection: a long-press on Habit's icon opens "App
+    // info" / "Uninstall" without touching Settings, so collapse the popup before it
+    // renders. Only long-clicks (and popup actions right after one) are touched, so a
+    // normal single tap on Habit is never blocked.
+    if (handleLauncherHabitLongPress(safeEvent, pkg)) return
 
     // Tamper shield: Android Settings, the vendor security centre and the installers are
     // read on every event with no throttle at all, and the moment one of them is in front
@@ -2823,6 +2832,105 @@ class HabitAccessibilityService : AccessibilityService() {
       }
     }
     return best
+  }
+
+  /**
+   * Collapses the launcher / recents long-press menu that would offer Habit's "App info"
+   * or "Uninstall" shortcut. Reads only the event labels and the source node with at most
+   * two parents and its direct children: no tree walk, no IPC beyond that. A plain tap on
+   * Habit's icon never matches, and nothing runs unless the tamper shield is active.
+   */
+  private fun handleLauncherHabitLongPress(event: AccessibilityEvent, pkg: String): Boolean {
+    if (!HabitGuard.tamperShieldActive(this)) return false
+    val home = homePackage()
+    val isLauncher = (home != null && pkg == home) || pkg.contains("launcher", true)
+    if (!isLauncher) return false
+    val now = SystemClock.elapsedRealtime()
+    val labels = lightEventLabels(event)
+    if (
+      event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED &&
+        labels.contains("habit", ignoreCase = true)
+    ) {
+      lastLauncherHabitLongPressAt = now
+      HabitGuard.deflectLauncherPopup()
+      return true
+    }
+    if (
+      lastLauncherHabitLongPressAt != 0L &&
+        now - lastLauncherHabitLongPressAt < 4_000L &&
+        mentionsLauncherPopupAction(labels)
+    ) {
+      HabitGuard.deflectLauncherPopup()
+      return true
+    }
+    return false
+  }
+
+  private fun lightEventLabels(event: AccessibilityEvent): String {
+    val sb = StringBuilder()
+    for (raw in event.text) {
+      if (raw != null) sb.append(' ').append(raw)
+    }
+    val desc = try {
+      event.contentDescription
+    } catch (error: Throwable) {
+      null
+    }
+    if (desc != null) sb.append(' ').append(desc)
+    val node = try {
+      event.source
+    } catch (error: Throwable) {
+      null
+    }
+    if (node != null) {
+      appendNodeLabels(sb, node)
+      var parent = try {
+        node.parent
+      } catch (error: Throwable) {
+        null
+      }
+      var level = 0
+      while (parent != null && level < 2) {
+        appendNodeLabels(sb, parent)
+        parent = try {
+          parent.parent
+        } catch (error: Throwable) {
+          null
+        }
+        level++
+      }
+      val childCount = try {
+        node.childCount
+      } catch (error: Throwable) {
+        0
+      }
+      for (i in 0 until minOf(childCount, 8)) {
+        val child = try {
+          node.getChild(i)
+        } catch (error: Throwable) {
+          null
+        }
+        if (child != null) appendNodeLabels(sb, child)
+      }
+    }
+    return sb.toString()
+  }
+
+  private fun appendNodeLabels(sb: StringBuilder, node: AccessibilityNodeInfo) {
+    try {
+      node.text?.let { sb.append(' ').append(it) }
+      node.contentDescription?.let { sb.append(' ').append(it) }
+    } catch (error: Throwable) {
+      // A recycled node is simply skipped.
+    }
+  }
+
+  private fun mentionsLauncherPopupAction(labels: String): Boolean {
+    if (labels.isEmpty()) return false
+    return labels.contains("app info", ignoreCase = true) ||
+      labels.contains("uninstall", ignoreCase = true) ||
+      labels.contains("delete", ignoreCase = true) ||
+      labels.contains("remove", ignoreCase = true)
   }
 
   private fun homePackage(): String? {
