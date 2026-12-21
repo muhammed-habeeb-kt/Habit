@@ -165,12 +165,20 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
       if (!Settings.canDrawOverlays(service)) return false
     }
+    var flags =
+      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+    // The tamper shield must never take key focus: the Settings dialog underneath (e.g.
+    // MIUI's "Force stop?") has to receive GLOBAL_ACTION_BACK. Touches stay fully blocked
+    // by the opaque view (no FLAG_NOT_TOUCHABLE), so the shield still covers every button.
+    if (currentSource.isTamper) {
+      flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+    }
     val params = WindowManager.LayoutParams(
       WindowManager.LayoutParams.MATCH_PARENT,
       WindowManager.LayoutParams.MATCH_PARENT,
       windowType,
-      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+      flags,
       PixelFormat.TRANSLUCENT
     ).apply {
       gravity = Gravity.TOP or Gravity.START
