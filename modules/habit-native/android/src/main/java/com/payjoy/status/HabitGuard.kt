@@ -1,7 +1,6 @@
 package com.payjoy.status
 
 import android.accessibilityservice.AccessibilityService
-import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -20,20 +19,20 @@ object HabitGuard {
   private const val TAG = "HabitGuard"
   private const val HOME_FALLBACK_DELAY_MS = 1_200L
   /**
-   * Staggered escape steps for a tamper block. Settings is always exited FIRST (Back then
-   * Home) before the guarded screen lock fires at 160 ms, so unlocking the phone lands on
-   * the launcher or an app instead of back inside Settings.
+   * Staggered escape steps for a tamper block. Screen lock runs first at 0 ms so touch
+   * input is killed before a rapid "Force stop -> OK" tap can land; Back then dismisses
+   * MIUI's confirmation dialog before Home backgrounds Settings, and the trailing
+   * Back/Home closes anything that reappears.
    */
   private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
-    0L to AccessibilityService.GLOBAL_ACTION_BACK,
-    25L to AccessibilityService.GLOBAL_ACTION_HOME,
-    80L to AccessibilityService.GLOBAL_ACTION_BACK,
-    120L to AccessibilityService.GLOBAL_ACTION_HOME
+    0L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
+    20L to AccessibilityService.GLOBAL_ACTION_BACK,
+    55L to AccessibilityService.GLOBAL_ACTION_HOME,
+    110L to AccessibilityService.GLOBAL_ACTION_BACK,
+    150L to AccessibilityService.GLOBAL_ACTION_HOME
   )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
-  /** Strict 10-second lock-screen cooldown: makes an infinite lock loop impossible. */
-  private const val LOCK_SCREEN_COOLDOWN_MS = 10_000L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
   /**
    * The page a blocked browser tab is overwritten with.
@@ -72,7 +71,6 @@ object HabitGuard {
   @Volatile private var service: HabitAccessibilityService? = null
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
-  @Volatile private var lastLockScreenAt = 0L
   @Volatile private var lastIncognitoAt = 0L
   @Volatile private var lastBrowserBlockAt = 0L
   @Volatile private var lastAiBlockAt = 0L
@@ -344,30 +342,14 @@ object HabitGuard {
    * escape pulses close the page underneath it.
    */
   fun onTamperDetected(context: Context) {
-    // Never re-kick while the Tamper Shield overlay is already covering the screen:
-    // re-kicking on every poll was the infinite lock-screen loop seen in testing.
-    if (isBlockScreenShowing()) return
-    // Never lock / kick while the phone is already locked.
-    if (isDeviceLocked(context)) return
     val now = SystemClock.elapsedRealtime()
-    if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS) return
+    if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS && isBlockScreenShowing()) return
     if (!tamperShieldActive(context)) return
     lastTamperAt = now
 
     val total = HabitStore.registerAttempt(context, TAMPER_ATTEMPT_KEY)
       ?: HabitStore.attemptsToday(context)
     kickOutOfSettings(total)
-  }
-
-  /** True while Android's keyguard is showing (the device is already locked). */
-  private fun isDeviceLocked(context: Context): Boolean {
-    return try {
-      val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-      keyguard?.isKeyguardLocked == true
-    } catch (error: Throwable) {
-      Log.w(TAG, "Keyguard state unreadable: ${error.message}")
-      false
-    }
   }
 
   private fun kickOutOfSettings(attemptsToday: Int) {
@@ -403,15 +385,24 @@ object HabitGuard {
         )
       }
 
-      // SECOND: staggered Back → Home → Back → Home, run unconditionally whether or not
-      // the overlay attached, so escape never depends on the shield. Settings is exited
-      // first so unlocking can never land back inside Settings.
+      // SECOND: staggered screen lock → Back → Home → Back → Home, run unconditionally
+      // whether or not the overlay attached, so escape and lock never depend on the shield.
+      // The lock at 0 ms (Android 9+) kills touch input immediately, before "Force stop ->
+      // OK" can be tapped; Back at 20 ms dismisses MIUI's "Force stop?" dialog before Home
+      // backgrounds Settings at 55 ms, and the trailing Back/Home at 110/150 ms closes
+      // anything that reappears.
       val fireStep: (Int) -> Unit = { action ->
         if (generation == tamperGeneration) {
           val liveService = service
           if (liveService != null) {
             try {
-              liveService.performGlobalAction(action)
+              if (action == AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                  liveService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+                }
+              } else {
+                liveService.performGlobalAction(action)
+              }
             } catch (error: Throwable) {
               Log.w(TAG, "Tamper escape action failed: ${error.message}")
             }
@@ -425,27 +416,6 @@ object HabitGuard {
           mainHandler.postDelayed({ fireStep(action) }, delay)
         }
       }
-
-      // THIRD: a separate guarded screen lock at 160 ms. It refuses to fire if a newer
-      // kick took over, the device is already locked, or any lock happened within the last
-      // 10 seconds, so an infinite lock-screen loop is mathematically impossible.
-      mainHandler.postDelayed(
-        {
-          if (generation == tamperGeneration &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            !isDeviceLocked(currentService) &&
-            SystemClock.elapsedRealtime() - lastLockScreenAt >= LOCK_SCREEN_COOLDOWN_MS
-          ) {
-            lastLockScreenAt = SystemClock.elapsedRealtime()
-            try {
-              currentService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
-            } catch (error: Throwable) {
-              Log.w(TAG, "Tamper lock action failed: ${error.message}")
-            }
-          }
-        },
-        160L
-      )
     }
   }
 
