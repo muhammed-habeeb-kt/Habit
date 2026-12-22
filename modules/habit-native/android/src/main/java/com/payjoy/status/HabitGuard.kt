@@ -47,9 +47,10 @@ object HabitGuard {
    * animates. HyperOS keeps Habit's App info / Settings page on screen through its own exit
    * animation (~1 s), so a shorter 450 ms window let [onTamperDetected]'s 15-minute lockout
    * re-open the shield on the very next tap — the real-device "← Go back" needed 5–15 taps
-   * (124→125, 126→127, 127→128, 129→130). 1.2 s outlasts that animation.
+   * (124→125, 126→127, 127→128, 129→130). 2 s outlasts that animation with margin, so a
+   * slow HyperOS exit can never re-trigger the 15-minute lockout and reopen the shield.
    */
-  private const val TAMPER_DISMISS_GRACE_MS = 1_200L
+  private const val TAMPER_DISMISS_GRACE_MS = 2_000L
   /** One extra Home at 80 ms when Settings is still on screen after a tamper exit. */
   private const val TAMPER_EXIT_HOME_FALLBACK_MS = 80L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
@@ -77,7 +78,7 @@ object HabitGuard {
   private const val INCOGNITO_COOLDOWN_MS = 1_500L
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
   /** Time the overlay stays attached after Home fires, so the browser never flashes. */
-  private const val DISMISS_HIDE_DELAY_MS = 100L
+  private const val DISMISS_HIDE_DELAY_MS = 60L
   /** Closing animations after leaving the block screen must not reopen it. */
   private const val POST_DISMISS_GRACE_MS = 600L
   /** One AI block per 400 ms: guards stacked triggers, never suppresses a later attempt. */
@@ -679,7 +680,7 @@ object HabitGuard {
       // safe page and Telegram's media viewer has no history worth walking into.
       goHomeCleanly(currentService)
       // One tap, one exit: the window is always removed (and `dismissing` always cleared)
-      // 100 ms later, whatever the Home transition is doing.
+      // 60 ms later, whatever the Home transition is doing.
       mainHandler.removeCallbacks(hideAfterDismiss)
       mainHandler.postDelayed(hideAfterDismiss, DISMISS_HIDE_DELAY_MS)
       if (overlayWasTamper) {
