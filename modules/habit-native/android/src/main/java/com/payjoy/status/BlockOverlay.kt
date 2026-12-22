@@ -234,10 +234,16 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
 
   private fun hideOnMain() {
     handler.removeCallbacks(autoHide)
+    // A hidden overlay owns nothing any more: clearing both latches here is what makes the
+    // next block's "← Go back" live from the very first tap.
+    backInFlight.set(false)
+    dismissRequested = false
     val view = root
     if (view != null && added) {
       try {
-        windowManager.removeView(view)
+        // removeViewImmediate tears the window down in this frame, so no lingering frame of
+        // the block screen is left painted over the app the user returned to.
+        windowManager.removeViewImmediate(view)
       } catch (error: Throwable) {
         Log.w(TAG, "Could not hide block overlay: ${error.message}")
       }
@@ -421,24 +427,17 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       setOnTouchListener { view, event ->
         when (event.action) {
           MotionEvent.ACTION_DOWN -> {
+            // Dismiss on the press itself, not on the release: waiting for an ACTION_UP
+            // inside strict bounds dropped real taps whenever the thumb drifted a few
+            // pixels or HyperOS sent an ACTION_CANCEL after the unlock, so the user had to
+            // tap several times before "← Go back" did anything.
             view.parent?.requestDisallowInterceptTouchEvent(true)
             view.alpha = 0.78f
+            view.performClick()
+            goBack()
             true
           }
-          MotionEvent.ACTION_UP -> {
-            view.parent?.requestDisallowInterceptTouchEvent(false)
-            view.alpha = 1f
-            // A finger that was dragged off the button (or a shade pulling over it) must not
-            // count as a tap: the dismiss fires once, cleanly, on an ACTION_UP inside it.
-            val inside = event.x >= 0f && event.y >= 0f &&
-              event.x <= view.width.toFloat() && event.y <= view.height.toFloat()
-            if (inside) {
-              view.performClick()
-              goBack()
-            }
-            true
-          }
-          MotionEvent.ACTION_CANCEL -> {
+          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
             view.parent?.requestDisallowInterceptTouchEvent(false)
             view.alpha = 1f
             true
@@ -656,6 +655,8 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     try {
       HabitGuard.dismissAndGoHome()
     } catch (error: Throwable) {
+      // Release the latch so a failed dismiss cannot leave the button dead for good.
+      backInFlight.set(false)
       Log.w(TAG, "Overlay back action failed: ${error.message}")
     }
   }
