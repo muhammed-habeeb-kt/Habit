@@ -133,6 +133,9 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     source: BlockSource,
     preferAccessibilityOverlay: Boolean = false
   ): Boolean {
+    // A fresh show() always owns the screen again: an interrupted dismiss (or a shield that
+    // was torn down by the window manager) must never leave the next "← Go back" dead.
+    dismissRequested = false
     // Already on screen for this exact block: keep the window it has instead of tearing a
     // painted screen down and re-adding it (a browser can emit several matching events a
     // second). The attachment check is what makes this safe — a stale flag is never trusted.
@@ -425,8 +428,14 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
           MotionEvent.ACTION_UP -> {
             view.parent?.requestDisallowInterceptTouchEvent(false)
             view.alpha = 1f
-            view.performClick()
-            goBack()
+            // A finger that was dragged off the button (or a shade pulling over it) must not
+            // count as a tap: the dismiss fires once, cleanly, on an ACTION_UP inside it.
+            val inside = event.x >= 0f && event.y >= 0f &&
+              event.x <= view.width.toFloat() && event.y <= view.height.toFloat()
+            if (inside) {
+              view.performClick()
+              goBack()
+            }
             true
           }
           MotionEvent.ACTION_CANCEL -> {

@@ -2644,7 +2644,7 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /** True while a Settings package is really in front of the user. */
-  private fun settingsInFront(): Boolean {
+  fun settingsInFront(): Boolean {
     // Use the real front window first: during a Settings launch animation rootInActiveWindow
     // can still report com.miui.home, which used to kill tamperPoll mid-transition.
     if (foregroundPackage()?.let { isSettingsOrDialogPackage(it) } == true) return true

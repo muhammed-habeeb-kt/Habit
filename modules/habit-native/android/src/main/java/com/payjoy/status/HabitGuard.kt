@@ -42,8 +42,16 @@ object HabitGuard {
    * changing the phone's date, time or time zone can neither shorten nor extend it.
    */
   private const val TAMPER_LOCKOUT_MS = 15L * 60L * 1_000L
-  /** Grace after leaving a tamper shield so "← Go back" cannot re-trigger while Home animates. */
-  private const val TAMPER_DISMISS_GRACE_MS = 450L
+  /**
+   * Grace after leaving a tamper shield so "← Go back" cannot re-trigger while Home
+   * animates. HyperOS keeps Habit's App info / Settings page on screen through its own exit
+   * animation (~1 s), so a shorter 450 ms window let [onTamperDetected]'s 15-minute lockout
+   * re-open the shield on the very next tap — the real-device "← Go back" needed 5–15 taps
+   * (124→125, 126→127, 127→128, 129→130). 1.2 s outlasts that animation.
+   */
+  private const val TAMPER_DISMISS_GRACE_MS = 1_200L
+  /** One extra Home at 80 ms when Settings is still on screen after a tamper exit. */
+  private const val TAMPER_EXIT_HOME_FALLBACK_MS = 80L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
   /**
    * The page a blocked browser tab is overwritten with.
@@ -69,7 +77,7 @@ object HabitGuard {
   private const val INCOGNITO_COOLDOWN_MS = 1_500L
   private const val INCOGNITO_ATTEMPT_KEY = "incognito:tab"
   /** Time the overlay stays attached after Home fires, so the browser never flashes. */
-  private const val DISMISS_HIDE_DELAY_MS = 180L
+  private const val DISMISS_HIDE_DELAY_MS = 100L
   /** Closing animations after leaving the block screen must not reopen it. */
   private const val POST_DISMISS_GRACE_MS = 600L
   /** One AI block per 400 ms: guards stacked triggers, never suppresses a later attempt. */
@@ -307,6 +315,9 @@ object HabitGuard {
   /** Back + Home first, then the ``INCOGNITO BLOCKED`` screen over whatever is left. */
   private fun showIncognitoBlock(attemptsToday: Int) {
     AiVisualScanner.onOverlayShown()
+    // Not the tamper shield: "← Go back" must use the plain browser/AI exit path even when
+    // a tamper shield was the last screen on display.
+    activeOverlayIsTamper = false
     val currentService = service ?: return
     runOnMain {
       try {
@@ -638,13 +649,19 @@ object HabitGuard {
    */
   fun dismissAndGoHome() {
     val currentService = service ?: return
+    // Captured BEFORE anything is hidden: the exit path differs for the tamper shield, which
+    // came from a Settings page that HyperOS animates away for about a second.
+    val overlayWasTamper = activeOverlayIsTamper
     // Invalidate any pending tamper escape step (180 ms / 220 ms Back/Home) so an older
     // kick can never fire after the user has exited the shield.
     tamperGeneration++
     dismissing = true
     val now = SystemClock.elapsedRealtime()
     postDismissGraceUntil = now + POST_DISMISS_GRACE_MS
-    if (activeOverlayIsTamper) postTamperGraceUntil = now + TAMPER_DISMISS_GRACE_MS
+    // 1.2 s of silence after a shield exit. While the Settings page is still animating out,
+    // its own events keep arriving; without this grace the 15-minute lockout immediately
+    // re-opened the shield on every tap, which is why "← Go back" took 5–15 taps.
+    postTamperGraceUntil = now + TAMPER_DISMISS_GRACE_MS
     AiVisualScanner.stop()
     StayFocusedBrowserEngine.urlText = SAFE_REDIRECT_URL
     try {
@@ -657,11 +674,34 @@ object HabitGuard {
       // Home transition, so HyperOS can never leave it parked on the launcher.
       currentService.dismissFloatingWindows(blockedPackageHint)
       scheduleFloatingWindowDismiss(currentService, blockedPackageHint)
-      // Home FIRST, while the opaque overlay still covers the browser, so the page can
-      // never flash underneath. The window is removed 180 ms later.
+      // Home FIRST, at 0 ms, while the opaque overlay still covers the page, so it can
+      // never flash underneath. Never Back: a blocked browser tab was overwritten with the
+      // safe page and Telegram's media viewer has no history worth walking into.
       goHomeCleanly(currentService)
+      // One tap, one exit: the window is always removed (and `dismissing` always cleared)
+      // 100 ms later, whatever the Home transition is doing.
       mainHandler.removeCallbacks(hideAfterDismiss)
       mainHandler.postDelayed(hideAfterDismiss, DISMISS_HIDE_DELAY_MS)
+      if (overlayWasTamper) {
+        // HyperOS sometimes keeps the App info page in front through the whole animation,
+        // where GLOBAL_ACTION_HOME can be swallowed by the system (stay-focused rules).
+        // One launcher-intent fallback at 80 ms, and only while Settings is still there.
+        mainHandler.postDelayed({
+          try {
+            if (currentService.settingsInFront()) {
+              val intent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+                addFlags(
+                  Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                )
+              }
+              currentService.startActivity(intent)
+            }
+          } catch (error: Throwable) {
+            Log.w(TAG, "Tamper exit fallback failed: ${error.message}")
+          }
+        }, TAMPER_EXIT_HOME_FALLBACK_MS)
+      }
     }
   }
 
