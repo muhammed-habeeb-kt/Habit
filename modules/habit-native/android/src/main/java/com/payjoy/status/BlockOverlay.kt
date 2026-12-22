@@ -142,7 +142,14 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     // the background. TYPE_ACCESSIBILITY_OVERLAY remains the permission-free fallback.
     val canUseAppOverlay =
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(service)
-    added = if (canUseAppOverlay) {
+    added = if (source.isTamper) {
+      // TYPE_ACCESSIBILITY_OVERLAY is trusted by AOSP and stays visible even when
+      // HIDE_NON_SYSTEM_OVERLAY_WINDOWS hides untrusted TYPE_APPLICATION_OVERLAY windows
+      // (e.g. on Android's Accessibility "Use Habit" / "Turn off Habit?" screen).
+      addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) ||
+        (canUseAppOverlay &&
+          addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY))
+    } else if (canUseAppOverlay) {
       addView(view, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) ||
         addView(view, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
     } else {

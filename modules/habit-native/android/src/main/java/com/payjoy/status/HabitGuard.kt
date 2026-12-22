@@ -20,17 +20,17 @@ object HabitGuard {
   private const val TAG = "HabitGuard"
   private const val HOME_FALLBACK_DELAY_MS = 1_200L
   /**
-   * Staggered escape steps for a tamper block. Screen lock runs first at 0 ms so touch
-   * input is killed before a rapid "Force stop -> OK" tap can land; Back then dismisses
-   * MIUI's confirmation dialog before Home backgrounds Settings, and the trailing
-   * Back/Home closes anything that reappears.
+   * Staggered escape steps for a tamper block. Back at 0 ms closes "Turn off Habit?" /
+   * "Force stop?" dialogs before anything else; screen lock follows at 35 ms so touch input
+   * is killed before a rapid confirmation tap can land; then Home backgrounds Settings and
+   * the trailing Back/Home closes anything that reappears.
    */
   private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
-    0L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
-    20L to AccessibilityService.GLOBAL_ACTION_BACK,
-    55L to AccessibilityService.GLOBAL_ACTION_HOME,
-    110L to AccessibilityService.GLOBAL_ACTION_BACK,
-    150L to AccessibilityService.GLOBAL_ACTION_HOME
+    0L to AccessibilityService.GLOBAL_ACTION_BACK,
+    35L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
+    75L to AccessibilityService.GLOBAL_ACTION_HOME,
+    130L to AccessibilityService.GLOBAL_ACTION_BACK,
+    170L to AccessibilityService.GLOBAL_ACTION_HOME
   )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
@@ -400,12 +400,12 @@ object HabitGuard {
         )
       }
 
-      // SECOND: staggered screen lock → Back → Home → Back → Home, run unconditionally
+      // SECOND: staggered Back → lock → Home → Back → Home, run unconditionally
       // whether or not the overlay attached, so escape and lock never depend on the shield.
-      // The lock at 0 ms (Android 9+) kills touch input immediately, before "Force stop ->
-      // OK" can be tapped; Back at 20 ms dismisses MIUI's "Force stop?" dialog before Home
-      // backgrounds Settings at 55 ms, and the trailing Back/Home at 110/150 ms closes
-      // anything that reappears.
+      // Back at 0 ms closes "Turn off Habit?" / "Force stop?" dialogs before anything
+      // else; the lock at 35 ms (Android 9+) kills touch input before a rapid confirmation
+      // tap can land; Home at 75 ms backgrounds Settings, and the trailing Back/Home at
+      // 130/170 ms closes anything that reappears.
       val fireStep: (Int) -> Unit = { action ->
         if (generation == tamperGeneration) {
           val liveService = service
