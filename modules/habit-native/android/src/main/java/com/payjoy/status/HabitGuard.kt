@@ -5,7 +5,6 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -20,35 +19,26 @@ object HabitGuard {
   private const val TAG = "HabitGuard"
   private const val HOME_FALLBACK_DELAY_MS = 1_200L
   /**
-   * Staggered escape steps for a tamper block. Screen lock at 0 ms kills touch input before
-   * a rapid Force Stop confirmation tap can land; then Back at 20 ms closes "Turn off
-   * Habit?" / "Force stop?" dialogs, Home at 55 ms backgrounds Settings, and the trailing
-   * Back/Home at 110/150 ms closes anything that reappears.
+   * Staggered escape steps for a tamper block, with no screen lock anywhere in them: locking
+   * the device left the user locked out of their own phone after every Settings page, and a
+   * HyperOS device already shows the shield over the switch under the finger. Back at 0 ms
+   * closes "Turn off Habit?" / "Force stop?" dialogs, Home at 35 ms backgrounds Settings,
+   * and the trailing Back/Home at 90/130 ms closes anything that reappears.
    */
   private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
-    0L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
-    20L to AccessibilityService.GLOBAL_ACTION_BACK,
-    55L to AccessibilityService.GLOBAL_ACTION_HOME,
-    110L to AccessibilityService.GLOBAL_ACTION_BACK,
-    150L to AccessibilityService.GLOBAL_ACTION_HOME
+    0L to AccessibilityService.GLOBAL_ACTION_BACK,
+    35L to AccessibilityService.GLOBAL_ACTION_HOME,
+    90L to AccessibilityService.GLOBAL_ACTION_BACK,
+    130L to AccessibilityService.GLOBAL_ACTION_HOME
   )
-  /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
+  /** Short guard so the 50 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
-  /** At most one screen lock per 10 s: an unlocked device must never loop-lock. */
-  private const val LOCK_SCREEN_COOLDOWN_MS = 10_000L
-  /**
-   * Once a tamper attempt has been seen, Android Settings and Habit's App info stay locked
-   * out for 15 minutes. Measured on the monotonic clock ([SystemClock.elapsedRealtime]), so
-   * changing the phone's date, time or time zone can neither shorten nor extend it.
-   */
-  private const val TAMPER_LOCKOUT_MS = 15L * 60L * 1_000L
   /**
    * Grace after leaving a tamper shield so "← Go back" cannot re-trigger while Home
    * animates. HyperOS keeps Habit's App info / Settings page on screen through its own exit
-   * animation (~1 s), so a shorter 450 ms window let [onTamperDetected]'s 15-minute lockout
-   * re-open the shield on the very next tap — the real-device "← Go back" needed 5–15 taps
-   * (124→125, 126→127, 127→128, 129→130). 2 s outlasts that animation with margin, so a
-   * slow HyperOS exit can never re-trigger the 15-minute lockout and reopen the shield.
+   * animation (~1 s), so a shorter 450 ms window re-opened the shield on the very next tap —
+   * the real-device "← Go back" needed 5–15 taps (124→125, 126→127, 127→128, 129→130).
+   * 2 s outlasts that animation with margin.
    */
   private const val TAMPER_DISMISS_GRACE_MS = 2_000L
   /** One extra Home at 80 ms when Settings is still on screen after a tamper exit. */
@@ -91,9 +81,6 @@ object HabitGuard {
   @Volatile private var service: HabitAccessibilityService? = null
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
-  /** Monotonic deadline of the Settings lockout, armed by the very first tamper attempt. */
-  @Volatile private var tamperLockoutUntilElapsed = 0L
-  @Volatile private var lastLockScreenAt = 0L
   @Volatile private var postTamperGraceUntil = 0L
   /** True while the current block overlay belongs to the tamper shield. */
   @Volatile private var activeOverlayIsTamper = false
@@ -365,22 +352,6 @@ object HabitGuard {
   }
 
   /**
-   * True while the 15-minute Settings lockout from an earlier tamper attempt is running.
-   *
-   * The lockout only exists for as long as [tamperShieldActive] holds: once the user has
-   * legitimately unlocked Habit (Normal mode, protection off), Settings is theirs again and
-   * the deadline is cleared. The remaining time is read from the monotonic clock, so a
-   * changed phone clock cannot bypass it.
-   */
-  fun isTamperLockoutActive(context: Context): Boolean {
-    if (!tamperShieldActive(context)) {
-      tamperLockoutUntilElapsed = 0L
-      return false
-    }
-    return SystemClock.elapsedRealtime() < tamperLockoutUntilElapsed
-  }
-
-  /**
    * Entry point for the tamper shield: the Settings screen in front would let the user end
    * protection. The opaque shield is shown first, in the same frame as the verdict, so the
    * control under the user's finger is covered before anything else happens; then four
@@ -396,10 +367,6 @@ object HabitGuard {
     if (!tamperShieldActive(context)) return
     if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS) return
     lastTamperAt = now
-    // The VERY FIRST attempt arms the 15-minute Settings / App info lockout, so the
-    // 10-second screen-lock cooldown below can never become a window for a rapid retry to
-    // slip through.
-    tamperLockoutUntilElapsed = now + TAMPER_LOCKOUT_MS
 
     val total = HabitStore.registerAttempt(context, TAMPER_ATTEMPT_KEY)
       ?: HabitStore.attemptsToday(context)
@@ -440,29 +407,16 @@ object HabitGuard {
         )
       }
 
-      // SECOND: staggered lock → Back → Home → Back → Home, run unconditionally
-      // whether or not the overlay attached, so escape and lock never depend on the shield.
-      // The lock at 0 ms (Android 9+) kills touch input before a rapid Force Stop
-      // confirmation tap can land; Back at 20 ms closes "Turn off Habit?" / "Force stop?"
-      // dialogs; Home at 55 ms backgrounds Settings, and the trailing Back/Home at
-      // 110/150 ms closes anything that reappears.
+      // SECOND: staggered Back → Home → Back → Home, run unconditionally whether or not
+      // the overlay attached, so the exit never depends on the shield. Nothing here locks
+      // the screen: the shield already covers the control under the finger, and locking the
+      // device on every Settings page locked the user out of their own phone.
       val fireStep: (Int) -> Unit = { action ->
         if (generation == tamperGeneration) {
           val liveService = service
           if (liveService != null) {
             try {
-              if (action == AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) {
-                val elapsed = SystemClock.elapsedRealtime()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                  !isDeviceLocked(liveService) &&
-                  elapsed - lastLockScreenAt >= LOCK_SCREEN_COOLDOWN_MS
-                ) {
-                  lastLockScreenAt = elapsed
-                  liveService.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
-                }
-              } else {
-                liveService.performGlobalAction(action)
-              }
+              liveService.performGlobalAction(action)
             } catch (error: Throwable) {
               Log.w(TAG, "Tamper escape action failed: ${error.message}")
             }
@@ -659,8 +613,8 @@ object HabitGuard {
     dismissing = true
     val now = SystemClock.elapsedRealtime()
     postDismissGraceUntil = now + POST_DISMISS_GRACE_MS
-    // 1.2 s of silence after a shield exit. While the Settings page is still animating out,
-    // its own events keep arriving; without this grace the 15-minute lockout immediately
+    // 2 s of silence after a shield exit. While the Settings page is still animating out,
+    // its own events keep arriving; without this grace the next tamper scan immediately
     // re-opened the shield on every tap, which is why "← Go back" took 5–15 taps.
     postTamperGraceUntil = now + TAMPER_DISMISS_GRACE_MS
     AiVisualScanner.stop()

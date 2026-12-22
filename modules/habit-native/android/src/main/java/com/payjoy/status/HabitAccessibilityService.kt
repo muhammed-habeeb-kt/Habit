@@ -295,30 +295,6 @@ class HabitAccessibilityService : AccessibilityService() {
     // Settings page is already in front, so the front window is checked on every event too;
     // the shield then arms from that window instead of waiting for a Settings event.
 
-    // 15-minute zero-IPC lockout. Once the first tamper attempt has armed it, Xiaomi's
-    // Security Centre (Habit's App info / Uninstall / Storage page) and the package
-    // installers are refused here, before a single node is read, so a rapid retry can never
-    // slip through while the 10 s screen-lock cooldown is running. com.android.settings is
-    // deliberately NOT part of that set: Wi-Fi, Display, Battery and the rest keep working,
-    // and Accessibility / Device Admin stay protected by the scan just below.
-    //
-    // Only the REAL foreground app window may fire it ([lockoutIntruder]), never the
-    // package an event happens to be attributed to: pulling down MIUI's notification shade
-    // renders Xiaomi's own "Today's Usage / Trash / Memory used" widget owned by
-    // com.miui.securitycenter, so trusting `pkg` here kicked the user out of AI Studio (or
-    // any normal app) with the shade open and armed the 15-minute lockout.
-    if (
-      HabitGuard.isTamperLockoutActive(this) &&
-        !isDeviceLocked() &&
-        !HabitGuard.isBlockScreenShowing()
-    ) {
-      if (lockoutIntruder() != null) {
-        AiVisualScanner.stop()
-        HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = false)
-        return
-      }
-    }
-
     val settingsEvent = pkg.isNotEmpty() && isSettingsOrDialogPackage(pkg)
     // App info can start rendering while rootInActiveWindow still reports com.miui.home:
     // any Settings window already present in service.windows on a window transition is a
@@ -2431,24 +2407,6 @@ class HabitAccessibilityService : AccessibilityService() {
    * there is no polling cost anywhere else.
    */
   private fun tamperTick(): Boolean {
-    // 15-minute zero-IPC lockout: an App info / Security Centre / installer page that opens
-    // during the lockout is kicked out on the first tick, with no node walk at all.
-    // com.android.settings is excluded, so ordinary Settings pages are never refused here,
-    // and only the real foreground app window counts ([lockoutIntruder]) — SystemUI's shade
-    // with Xiaomi's security-centre usage widget on it is not an intruder.
-    if (
-      HabitGuard.isTamperLockoutActive(this) &&
-        !isDeviceLocked() &&
-        !HabitGuard.isBlockScreenShowing()
-    ) {
-      if (lockoutIntruder() != null) {
-        AiVisualScanner.stop()
-        HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = false)
-        // Keep the watch alive: the block-screen branch below exits Settings on its next
-        // tick, exactly like a scan hit.
-        return true
-      }
-    }
     if (isDeviceLocked()) return false
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
@@ -2745,46 +2703,6 @@ class HabitAccessibilityService : AccessibilityService() {
       pkg.contains("packageinstaller")
 
   /**
-   * The packages the 15-minute tamper lockout refuses outright.
-   *
-   * Xiaomi's Security Centre hosts Habit's App info / Storage / Uninstall page and the
-   * vendor installers confirm the uninstall, so those two families are blocked with zero
-   * node reads while the lockout is running. `com.android.settings` is intentionally absent
-   * (it contains neither "securitycenter" nor "packageinstaller"): the main Settings app
-   * must stay fully usable, and its Accessibility / Device Admin screens are still guarded
-   * by [scanTamperWindows].
-   */
-  private fun isLockoutBlockedPackage(pkg: String): Boolean =
-    pkg.contains("securitycenter") || pkg.contains("packageinstaller")
-
-  /**
-   * The package the 15-minute tamper lockout may refuse right now, or null when nothing
-   * should happen.
-   *
-   * ONLY the real foreground app window is judged, never the package an accessibility event
-   * was attributed to. HyperOS renders the notification shade with Xiaomi's own "Today's
-   * Usage / Trash / Memory used" widget, which belongs to `com.miui.securitycenter`, so an
-   * event from the shade would otherwise look like the App info page and fire the lockout
-   * while SystemUI (or AI Studio, or any normal app) is actually what the user is looking at.
-   *
-   * SystemUI, Habit itself and the launcher are never intruders, and an unreadable front
-   * window is no reason to fire either. `com.android.settings` stays usable: it is not a
-   * lockout package, and its Accessibility / Device Admin screens keep being guarded by
-   * [scanTamperWindows].
-   */
-  private fun lockoutIntruder(): String? {
-    // The active root can be missing for seconds at a time (Settings animating a page in, a
-    // dialog taking focus, MIUI's own security component drawing), and waiting for it to
-    // come back was the 4 s stall before the App info lockout kicked in. The topmost real
-    // application window answers the same question without it.
-    val front = foregroundPackage() ?: topApplicationWindowPackage() ?: return null
-    if (front == "com.android.systemui") return null
-    if (front == packageName) return null
-    if (front == homePackage()) return null
-    return if (isLockoutBlockedPackage(front)) front else null
-  }
-
-  /**
    * Settings packages plus the "android" system window while Habit's App info context is
    * fresh: MIUI sometimes attributes its "Force stop?" confirmation dialog to "android",
    * so that dialog must be scanned too, but only inside Habit's own context.
@@ -3041,44 +2959,6 @@ class HabitAccessibilityService : AccessibilityService() {
         null
       } ?: continue
       if (owner == packageName || isTransientOverlay(owner)) continue
-      val layer = try {
-        window.layer
-      } catch (error: Throwable) {
-        0
-      }
-      if (layer > bestLayer) {
-        bestLayer = layer
-        best = owner
-      }
-    }
-    return best
-  }
-
-  /**
-   * Package of the topmost real application window in `service.windows`, never an
-   * accessibility overlay, a system overlay or a tiny window.
-   *
-   * [foregroundPackage] can be null for seconds while a Settings page animates in or a
-   * dialog takes focus; the window list is always there, so the lockout check does not have
-   * to wait for the active root to come back.
-   */
-  private fun topApplicationWindowPackage(): String? {
-    val list = currentWindowList() ?: return null
-    var best: String? = null
-    var bestLayer = Int.MIN_VALUE
-    for (window in list) {
-      if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-      if (isTinyWindow(window)) continue
-      val root = try {
-        window.root
-      } catch (error: Throwable) {
-        null
-      } ?: continue
-      val owner = try {
-        root.packageName?.toString()
-      } catch (error: Throwable) {
-        null
-      } ?: continue
       val layer = try {
         window.layer
       } catch (error: Throwable) {
