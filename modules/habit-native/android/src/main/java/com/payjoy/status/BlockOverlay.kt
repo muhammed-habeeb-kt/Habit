@@ -82,6 +82,7 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
 
   private var root: FrameLayout? = null
   private var added = false
+  private var dismissRequested = false
   private var currentSource: BlockSource = BlockSource.BROWSER
   private val backInFlight = AtomicBoolean(false)
 
@@ -138,7 +139,9 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     if (isShowing() && source == currentSource) {
       // Clear the in-flight dismiss latch before reusing the attached overlay, so an
       // interrupted dismiss can never leave "← Go back" dead on screen.
+      dismissRequested = false
       backInFlight.set(false)
+      root?.visibility = View.VISIBLE
       handler.removeCallbacks(autoHide)
       handler.postDelayed(autoHide, AUTO_HIDE_MS)
       return true
@@ -208,6 +211,7 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       }
     }
     return try {
+      view.visibility = View.VISIBLE
       windowManager.addView(view, params)
       true
     } catch (error: Throwable) {
@@ -411,14 +415,27 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       isFocusable = false
       isFocusableInTouchMode = false
       contentDescription = "Go back to the previous screen"
-      setOnClickListener { goBack() }
       setOnTouchListener { view, event ->
         when (event.action) {
-          MotionEvent.ACTION_DOWN -> view.parent?.requestDisallowInterceptTouchEvent(true)
-          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+          MotionEvent.ACTION_DOWN -> {
+            view.parent?.requestDisallowInterceptTouchEvent(true)
+            view.alpha = 0.78f
+            true
+          }
+          MotionEvent.ACTION_UP -> {
             view.parent?.requestDisallowInterceptTouchEvent(false)
+            view.alpha = 1f
+            view.performClick()
+            goBack()
+            true
+          }
+          MotionEvent.ACTION_CANCEL -> {
+            view.parent?.requestDisallowInterceptTouchEvent(false)
+            view.alpha = 1f
+            true
+          }
+          else -> false
         }
-        false
       }
       setOnKeyListener { _, keyCode, event ->
         if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER) &&
@@ -622,6 +639,7 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     // fallback can all arrive in the same frame, and the second one must not fire Home or
     // hide the overlay twice.
     if (!backInFlight.compareAndSet(false, true)) return
+    dismissRequested = true
     // Home is fired first and the overlay stays attached for 180 ms afterwards, so the
     // browser underneath is never flashed before the launcher takes the screen. Never a
     // global Back: the blocked tab was overwritten with the safe page, so Back would reopen
