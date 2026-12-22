@@ -2458,6 +2458,15 @@ class HabitAccessibilityService : AccessibilityService() {
         isHabitAppInfoContext = false
         return false
       }
+      // Android's own Settings screens (Accessibility "Use Habit", "Downloaded apps",
+      // "Turn off Habit?") sit under HIDE_NON_SYSTEM_OVERLAY_WINDOWS, which hides untrusted
+      // application overlays; MIUI's App info (com.miui.securitycenter) does not, so it
+      // keeps the proven application-overlay-first order.
+      val isAndroidSettings = roots.any { r ->
+        r.packageName?.toString() == "com.android.settings" ||
+          tamperRootHasText(r, "Use Habit") ||
+          tamperRootHasText(r, "Turn off Habit")
+      }
 
       // Fast path (<2 ms, a handful of IPC calls): ask each root directly for the decisive
       // strings before the full node walk, so MIUI's "Force stop?" dialog and Habit's own
@@ -2468,7 +2477,7 @@ class HabitAccessibilityService : AccessibilityService() {
       val quickHabitContext = habitContextActive(now)
       if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now, clicked, clickedLabel)) {
         AiVisualScanner.stop()
-        HabitGuard.onTamperDetected(this)
+        HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = isAndroidSettings)
         return true
       }
 
@@ -2513,7 +2522,7 @@ class HabitAccessibilityService : AccessibilityService() {
         // Stop the scanner before the overlay exists so the covered screen is never
         // classified, exactly like the browser and AI block flows.
         AiVisualScanner.stop()
-        HabitGuard.onTamperDetected(this)
+        HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = isAndroidSettings)
         return true
       }
       false
