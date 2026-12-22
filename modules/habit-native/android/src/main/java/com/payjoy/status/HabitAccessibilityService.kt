@@ -40,6 +40,7 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   @Volatile private var discoveredBrowsers: Set<String> = emptySet()
   private var browserPackageReceiver: BroadcastReceiver? = null
+  private var userPresentReceiver: BroadcastReceiver? = null
   /**
    * `window.id -> packageName` for the previous and the current window scan, so identifying
    * the packages on screen does not have to root every window again. A root is still fetched
@@ -203,6 +204,7 @@ class HabitAccessibilityService : AccessibilityService() {
       // the service connected emits no fresh event, so its chrome is inspected once here.
       refreshBrowserPackages()
       registerBrowserPackageReceiver()
+      registerUserPresentReceiver()
       noteBrowserFront(foregroundPackage() ?: "")
       browserFrontPackage()?.let { handleBrowserFront(it) }
       // Error 2 is both "FLAG_SECURE window" and "no screenshot access", so the capability
@@ -1263,6 +1265,56 @@ class HabitAccessibilityService : AccessibilityService() {
       unregisterReceiver(receiver)
     } catch (error: Throwable) {
       Log.w(TAG, "Browser package receiver already gone: ${error.message}")
+    }
+  }
+
+  /**
+   * Unlock wake-up for the tamper shield. While the phone is locked the 100 ms Settings
+   * watch stops (and unlocking does not emit a Settings window event), so a 0 ms lock that
+   * landed inside App info used to be followed by a silent return to Settings once the user
+   * unlocked. ACTION_USER_PRESENT fires on every unlock, so the shield re-checks the window
+   * in front right then and either closes the waiting Settings page or re-arms the watch.
+   */
+  private fun registerUserPresentReceiver() {
+    if (userPresentReceiver != null) return
+    val receiver = object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        if (intent?.action != Intent.ACTION_USER_PRESENT) return
+        try {
+          if (!HabitGuard.tamperShieldActive(this@HabitAccessibilityService)) return
+          if (!settingsInFront()) return
+          if (HabitGuard.isBlockScreenShowing()) {
+            performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+          } else {
+            scanTamperWindows(null)
+            armTamperWatch()
+          }
+        } catch (error: Throwable) {
+          Log.w(TAG, "Unlock tamper re-check failed: ${error.message}")
+        }
+      }
+    }
+    try {
+      ContextCompat.registerReceiver(
+        this,
+        receiver,
+        IntentFilter(Intent.ACTION_USER_PRESENT),
+        ContextCompat.RECEIVER_EXPORTED
+      )
+      userPresentReceiver = receiver
+    } catch (error: Throwable) {
+      Log.w(TAG, "Unlock receiver unavailable: ${error.message}")
+    }
+  }
+
+  private fun unregisterUserPresentReceiver() {
+    val receiver = userPresentReceiver ?: return
+    userPresentReceiver = null
+    try {
+      unregisterReceiver(receiver)
+    } catch (error: Throwable) {
+      Log.w(TAG, "Unlock receiver already gone: ${error.message}")
     }
   }
 
@@ -2428,7 +2480,9 @@ class HabitAccessibilityService : AccessibilityService() {
    * ("Allow restricted settings"). Only an actual destructive tap or its dialog blocks.
    */
   private fun scanTamperWindows(event: AccessibilityEvent?): Boolean {
-    if (isDeviceLocked()) return false
+    // A real tap (event) is never ignored because of a stale lock check: right after
+    // unlocking, the poll can still report locked while the tap lands on a Settings button.
+    if (event == null && isDeviceLocked()) return false
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
       if (settingsInFront() && now - lastUnlockExitAt >= 120L) {
@@ -3160,6 +3214,7 @@ class HabitAccessibilityService : AccessibilityService() {
     stopMainBrowserLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
+    unregisterUserPresentReceiver()
     AiVisualScanner.stop()
     HabitGuard.detach()
     return super.onUnbind(intent)
@@ -3171,6 +3226,7 @@ class HabitAccessibilityService : AccessibilityService() {
     stopMainBrowserLoop()
     stopUrlScanWorker()
     unregisterBrowserPackageReceiver()
+    unregisterUserPresentReceiver()
     AiVisualScanner.release()
     HabitGuard.detach()
     super.onDestroy()
