@@ -103,6 +103,12 @@ class HabitAccessibilityService : AccessibilityService() {
   @Volatile private var isHabitAppInfoContext = false
   @Volatile private var habitAppInfoContextAt = 0L
   /**
+   * Last time the App info guard bar was measured. The fast path and the deep walk both see
+   * Habit's App info page on every tick, and re-measuring the button bounds 20 times a second
+   * would be pure IPC churn for a strip that only changes on rotation.
+   */
+  @Volatile private var lastAppInfoBarAt = 0L
+  /**
    * Staged FLAG_SECURE probes. A private tab is a secure window, so a screenshot of it is
    * refused; [probeGeneration] cancels the remaining stages once the tab has been caught.
    */
@@ -2407,7 +2413,10 @@ class HabitAccessibilityService : AccessibilityService() {
    * there is no polling cost anywhere else.
    */
   private fun tamperTick(): Boolean {
-    if (isDeviceLocked()) return false
+    if (isDeviceLocked()) {
+      AppInfoGuardBar.hide()
+      return false
+    }
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
       if (settingsInFront() && now - lastUnlockExitAt >= 120L) {
@@ -2419,10 +2428,18 @@ class HabitAccessibilityService : AccessibilityService() {
           Log.w(TAG, "Tamper unlock exit failed: ${error.message}")
         }
       }
+      AppInfoGuardBar.hide()
       return false
     }
-    if (!HabitGuard.tamperShieldActive(this)) return false
-    if (!settingsInFront()) return false
+    if (!HabitGuard.tamperShieldActive(this)) {
+      AppInfoGuardBar.hide()
+      return false
+    }
+    if (!settingsInFront()) {
+      // Settings left the display: the App info guard bar belongs to that page only.
+      AppInfoGuardBar.hide()
+      return false
+    }
     scanTamperWindows(null)
     // A hit shows the shield, which then owns the front window; polling has nothing left to
     // cover, and the next Settings event re-arms it if the user comes back.
@@ -2459,6 +2476,9 @@ class HabitAccessibilityService : AccessibilityService() {
     tamperPolling = false
     tamperFollowUpsScheduled = false
     tamperHandler.removeCallbacksAndMessages(null)
+    // The watch is the only thing that keeps the App info guard bar meaningful; whenever it
+    // stops (shield inactive, device locked, service unbound) the bar goes with it.
+    AppInfoGuardBar.hide()
   }
 
   private val tamperPoll = object : Runnable {
@@ -2496,7 +2516,10 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun scanTamperWindows(event: AccessibilityEvent?): Boolean {
     // A real tap (event) is never ignored because of a stale lock check: right after
     // unlocking, the poll can still report locked while the tap lands on a Settings button.
-    if (event == null && isDeviceLocked()) return false
+    if (event == null && isDeviceLocked()) {
+      AppInfoGuardBar.hide()
+      return false
+    }
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
       if (settingsInFront() && now - lastUnlockExitAt >= 120L) {
@@ -2508,10 +2531,14 @@ class HabitAccessibilityService : AccessibilityService() {
           Log.w(TAG, "Tamper unlock exit failed: ${error.message}")
         }
       }
+      AppInfoGuardBar.hide()
       return false
     }
     return try {
-      if (!HabitGuard.tamperShieldActive(this)) return false
+      if (!HabitGuard.tamperShieldActive(this)) {
+        AppInfoGuardBar.hide()
+        return false
+      }
 
       val clicked = event?.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
       val clickedLabel = if (clicked && event != null) tamperClickedText(event) else ""
@@ -2524,7 +2551,15 @@ class HabitAccessibilityService : AccessibilityService() {
       val roots = settingsRoots(activeRoot)
       if (roots.isEmpty()) {
         isHabitAppInfoContext = false
+        AppInfoGuardBar.hide()
         return false
+      }
+      // Any app that is not a Settings / security / installer page means the user left the
+      // App info screen (Home, Habit itself, a browser …): the bar must never sit on top of
+      // an unrelated app's bottom controls.
+      val front = foregroundPackage()
+      if (front != null && front != packageName && !isSettingsOrDialogPackage(front)) {
+        AppInfoGuardBar.hide()
       }
       // Android's own Settings screens (Accessibility "Use Habit", "Downloaded apps",
       // "Turn off Habit?") sit under HIDE_NON_SYSTEM_OVERLAY_WINDOWS, which hides untrusted
@@ -2583,6 +2618,24 @@ class HabitAccessibilityService : AccessibilityService() {
       val habitContext = habitContextActive(now)
       if (!habitContext) isHabitAppInfoContext = false
 
+      // Choice A: Habit's own App info / Storage page stays open while Strict / Aggressive is
+      // locked, and only its bottom destructive strip is covered by the opaque guard bar, so
+      // Force stop / Uninstall / Clear data can never be tapped while App permissions,
+      // Notifications, Power and the ⋮ menu stay reachable. Any page that shows a fatal
+      // string (dialog, accessibility toggle, device-admin deactivation) is left to the
+      // full-screen shield further down instead.
+      val appInfoPage = strictLockActive() && habitContext && mentionsHabit &&
+        texts.any { text ->
+          text.contains("force stop") || text.contains("clear data") ||
+            text.contains("uninstall") || text.contains("storage")
+        } &&
+        texts.none { text -> tamperTextIsFatal(text) }
+      if (appInfoPage) {
+        showAppInfoGuardBar(roots)
+      } else {
+        AppInfoGuardBar.hide()
+      }
+
       for (text in texts) {
         if (text.isEmpty()) continue
         if (!tamperWindowIsFatal(text, clickedLabel, clicked, habitContext)) continue
@@ -2613,6 +2666,79 @@ class HabitAccessibilityService : AccessibilityService() {
   } catch (_: Throwable) {
     true
   }
+
+  /**
+   * Chooses the opaque bar height from the live bounds of the destructive button and shows
+   * the bar. It measures the top of the Force stop / Clear data / Uninstall node and covers
+   * everything from there to the bottom of the screen (plus a 28 dp cushion), clamped to
+   * 64 dp .. 20 % of the display so a missing or odd node can never leave a gap over the
+   * buttons or cover the whole page.
+   */
+  private fun showAppInfoGuardBar(roots: List<AccessibilityNodeInfo>) {
+    if (!strictLockActive() || isDeviceLocked() || HabitGuard.isBlockScreenShowing()) {
+      AppInfoGuardBar.hide()
+      return
+    }
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastAppInfoBarAt < APP_INFO_BAR_REFRESH_MS) return
+    lastAppInfoBarAt = now
+    val measured = roots.firstOrNull { root ->
+      APP_INFO_BAR_LABELS.any { label -> tamperRootHasText(root, label) }
+    }
+    if (measured == null) {
+      AppInfoGuardBar.hide()
+      return
+    }
+    AppInfoGuardBar.show(this, appInfoBarHeightPx(measured))
+  }
+
+  /** Bottom strip height in pixels, measured from the real destructive button node. */
+  private fun appInfoBarHeightPx(root: AccessibilityNodeInfo): Int {
+    val metrics = resources.displayMetrics
+    val density = metrics.density
+    val screenHeight = metrics.heightPixels
+    val fallback = (screenHeight * 0.11f).toInt().coerceAtLeast(1)
+    var top = -1
+    for (label in APP_INFO_BAR_LABELS) {
+      val nodes = try {
+        root.findAccessibilityNodeInfosByText(label)
+      } catch (_: Throwable) {
+        null
+      } ?: continue
+      for (node in nodes) {
+        val visible = try {
+          node.isVisibleToUser
+        } catch (_: Throwable) {
+          false
+        }
+        if (!visible) continue
+        val bounds = Rect()
+        try {
+          node.getBoundsInScreen(bounds)
+        } catch (_: Throwable) {
+          continue
+        }
+        if (bounds.width() <= 0) continue
+        if (bounds.top > top) top = bounds.top
+      }
+    }
+    if (top <= 0) return fallback
+    val max = (screenHeight * 0.20f).toInt().coerceAtLeast(1)
+    val min = (64 * density).toInt().coerceAtMost(max)
+    return (screenHeight - top + (28 * density).toInt()).coerceIn(min, max)
+  }
+
+  /** True when a Settings window shows a string that must still kick the user out. */
+  private fun rootHasFatalTamperText(root: AccessibilityNodeInfo): Boolean =
+    TAMPER_ACCESSIBILITY_TRIGGERS.any { needle -> tamperRootHasText(root, needle) } ||
+      TAMPER_DEVICE_ADMIN_TRIGGERS.any { needle -> tamperRootHasText(root, needle) } ||
+      TAMPER_CONFIRM_TEXT.any { needle -> tamperRootHasText(root, needle) }
+
+  /** Same test on an already-collected window text (lowercased). */
+  private fun tamperTextIsFatal(text: String): Boolean =
+    TAMPER_ACCESSIBILITY_TRIGGERS.any { text.contains(it) } ||
+      TAMPER_DEVICE_ADMIN_TRIGGERS.any { text.contains(it) } ||
+      TAMPER_CONFIRM_TEXT.any { text.contains(it) }
 
   /** True while a Settings package is really in front of the user. */
   fun settingsInFront(): Boolean {
@@ -2676,13 +2802,18 @@ class HabitAccessibilityService : AccessibilityService() {
         isHabitAppInfoContext = true
         habitAppInfoContextAt = now
       }
+      // Choice A: Habit's own App info / Storage page is no longer a kick-out. It stays open
+      // with its bottom destructive strip covered by the opaque guard bar, as long as no
+      // fatal dialog / accessibility / device-admin string is on the same window.
       if (
-        strictLock && mentionsHabit &&
+        strictLock && mentionsHabit && !rootHasFatalTamperText(root) &&
           (tamperRootHasText(root, "Force stop") ||
             tamperRootHasText(root, "Clear data") ||
             tamperRootHasText(root, "App info") ||
             tamperRootHasText(root, "Storage"))
-      ) return true
+      ) {
+        showAppInfoGuardBar(listOf(root))
+      }
       if (!activeHabitContext) continue
       for (needle in confirm) {
         if (tamperRootHasText(root, needle)) return true
@@ -2869,27 +3000,11 @@ class HabitAccessibilityService : AccessibilityService() {
 
     if (!habitContext) return false
 
-    // Under Strict or Aggressive lock, Habit's own App info / Storage page is blocked on
-    // entry (0 ms) instead of merely on a destructive tap, so the Force stop dialog can
-    // never even be opened. Normal mode / unlocked still allows App info for permissions
-    // and restricted-settings setup.
-    val strictLock = try {
-      val st = HabitStore.state(this)
-      st.protectionEnabled && st.mode != ProtectionState.MODE_NORMAL
-    } catch (_: Throwable) {
-      true
-    }
-    if (
-      strictLock &&
-      (text.contains("app info") ||
-        text.contains("advanced settings") ||
-        text.contains("storage") ||
-        text.contains("force stop") ||
-        text.contains("clear data") ||
-        text.contains("clear all data"))
-    ) {
-      return true
-    }
+    // Habit's own App info / Storage page is deliberately NOT fatal: under Strict /
+    // Aggressive it stays open with only its bottom destructive strip covered by
+    // AppInfoGuardBar, so a destructive tap under the bar is impossible while App
+    // permissions, Notifications and the ⋮ menu remain usable. Its confirmation dialogs,
+    // the accessibility toggle and device admin deactivation stay fatal below.
 
     // Screen C — Habit's device-admin deactivation page. Blocked on entry, exactly like the
     // accessibility toggle: lowering the mode needs Habit's own unlock flow first.
@@ -3224,6 +3339,8 @@ class HabitAccessibilityService : AccessibilityService() {
 
   override fun onUnbind(intent: Intent?): Boolean {
     stopTamperWatch()
+    // The guard bar is a window owned by this service: it must never outlive the connection.
+    AppInfoGuardBar.hide()
     stopPrivateProbes()
     stopMainBrowserLoop()
     stopUrlScanWorker()
@@ -3236,6 +3353,8 @@ class HabitAccessibilityService : AccessibilityService() {
 
   override fun onDestroy() {
     stopTamperWatch()
+    // A finished service owns no overlay: drop the App info guard bar with the rest.
+    AppInfoGuardBar.hide()
     // The service instance is finished: end its scan thread instead of leaving one idle
     // HandlerThread behind per accessibility reconnect.
     tamperThread.quitSafely()
@@ -3606,6 +3725,11 @@ class HabitAccessibilityService : AccessibilityService() {
       "downloaded apps",
       "downloaded services"
     )
+
+    /** Labels of the bottom action bar [AppInfoGuardBar] covers on Habit's App info page. */
+    private val APP_INFO_BAR_LABELS = arrayOf("Force stop", "Clear data", "Uninstall")
+    /** Re-measure the guarded strip at most this often (rotation is the only real change). */
+    private const val APP_INFO_BAR_REFRESH_MS = 200L
 
     /** Screen B: controls that end protection when the user taps them on Habit's page. */
     private val TAMPER_DANGER_LABELS = listOf(

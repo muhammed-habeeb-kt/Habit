@@ -376,6 +376,10 @@ object HabitGuard {
   private fun kickOutOfSettings(attemptsToday: Int, preferAccessibilityOverlay: Boolean = false) {
     // A covered screen must never be classified again; stop before the overlay is added.
     AiVisualScanner.onOverlayShown()
+    // The bottom App info guard bar and the full-screen shield must never stack: the shield
+    // is the stronger verdict (a dialog, a destructive tap, accessibility or device admin),
+    // so it takes the whole screen while the bar disappears at once.
+    AppInfoGuardBar.hide()
     val currentService = service ?: run {
       AiVisualScanner.noteOverlayError("tamper block skipped: accessibility service is not attached")
       return
