@@ -282,6 +282,26 @@ class HabitAccessibilityService : AccessibilityService() {
     // An event can also be attributed to another package (SystemUI, the launcher) while a
     // Settings page is already in front, so the front window is checked on every event too;
     // the shield then arms from that window instead of waiting for a Settings event.
+
+    // 15-minute zero-IPC lockout. Once the first tamper attempt has armed it, Xiaomi's
+    // Security Centre (Habit's App info / Uninstall / Storage page) and the package
+    // installers are refused here, before a single node is read, so a rapid retry can never
+    // slip through while the 10 s screen-lock cooldown is running. com.android.settings is
+    // deliberately NOT part of that set: Wi-Fi, Display, Battery and the rest keep working,
+    // and Accessibility / Device Admin stay protected by the scan just below.
+    if (
+      HabitGuard.isTamperLockoutActive(this) &&
+        !isDeviceLocked() &&
+        !HabitGuard.isBlockScreenShowing()
+    ) {
+      val front = foregroundPackage()
+      if (isLockoutBlockedPackage(pkg) || (front != null && isLockoutBlockedPackage(front))) {
+        AiVisualScanner.stop()
+        HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = false)
+        return
+      }
+    }
+
     val settingsEvent = pkg.isNotEmpty() && isSettingsOrDialogPackage(pkg)
     // App info can start rendering while rootInActiveWindow still reports com.miui.home:
     // any Settings window already present in service.windows on a window transition is a
@@ -2394,6 +2414,23 @@ class HabitAccessibilityService : AccessibilityService() {
    * there is no polling cost anywhere else.
    */
   private fun tamperTick(): Boolean {
+    // 15-minute zero-IPC lockout: an App info / Security Centre / installer page that opens
+    // during the lockout is kicked out on the first tick, with no node walk at all.
+    // com.android.settings is excluded, so ordinary Settings pages are never refused here.
+    if (
+      HabitGuard.isTamperLockoutActive(this) &&
+        !isDeviceLocked() &&
+        !HabitGuard.isBlockScreenShowing()
+    ) {
+      val front = foregroundPackage()
+      if (front != null && isLockoutBlockedPackage(front)) {
+        AiVisualScanner.stop()
+        HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = false)
+        // Keep the watch alive: the block-screen branch below exits Settings on its next
+        // tick, exactly like a scan hit.
+        return true
+      }
+    }
     if (isDeviceLocked()) return false
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
@@ -2687,6 +2724,19 @@ class HabitAccessibilityService : AccessibilityService() {
       pkg.contains(".settings") ||
       pkg.contains("securitycenter") ||
       pkg.contains("packageinstaller")
+
+  /**
+   * The packages the 15-minute tamper lockout refuses outright.
+   *
+   * Xiaomi's Security Centre hosts Habit's App info / Storage / Uninstall page and the
+   * vendor installers confirm the uninstall, so those two families are blocked with zero
+   * node reads while the lockout is running. `com.android.settings` is intentionally absent
+   * (it contains neither "securitycenter" nor "packageinstaller"): the main Settings app
+   * must stay fully usable, and its Accessibility / Device Admin screens are still guarded
+   * by [scanTamperWindows].
+   */
+  private fun isLockoutBlockedPackage(pkg: String): Boolean =
+    pkg.contains("securitycenter") || pkg.contains("packageinstaller")
 
   /**
    * Settings packages plus the "android" system window while Habit's App info context is
