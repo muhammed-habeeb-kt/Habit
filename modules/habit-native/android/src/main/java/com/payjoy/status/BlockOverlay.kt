@@ -85,6 +85,12 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   private var dismissRequested = false
   private var currentSource: BlockSource = BlockSource.BROWSER
   private val backInFlight = AtomicBoolean(false)
+  /**
+   * The amber "← Go back" label, kept so the press feedback ("Closing...") can be undone
+   * whenever a block screen is drawn or reused — a leftover "Closing..." on the next block
+   * would look like a dead screen the user cannot leave.
+   */
+  private var goBackLabel: TextView? = null
 
   /** Dismissing is the same as leaving the blocked content: Home, never Back. */
   private val autoHide = Runnable { HabitGuard.dismissAndGoHome() }
@@ -144,6 +150,8 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
       // interrupted dismiss can never leave "← Go back" dead on screen.
       dismissRequested = false
       backInFlight.set(false)
+      goBackLabel?.text = GO_BACK_LABEL
+      goBackLabel?.alpha = 1f
       root?.visibility = View.VISIBLE
       handler.removeCallbacks(autoHide)
       handler.postDelayed(autoHide, AUTO_HIDE_MS)
@@ -151,6 +159,9 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     }
     hide()
     backInFlight.set(false)
+    // buildRoot() creates a fresh goBackLabel; forget the old one first so a detached view
+    // is never written to.
+    goBackLabel = null
     currentSource = source
     val view = buildRoot(attemptsToday, source)
     // TYPE_APPLICATION_OVERLAY (with "display over other apps") is preferred: MIUI / HyperOS
@@ -416,7 +427,8 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   }
 
   private fun goBackButton(): View {
-    return label("←  Go back", 16f, BUTTON_TEXT, Typeface.DEFAULT_BOLD).apply {
+    return label(GO_BACK_LABEL, 16f, BUTTON_TEXT, Typeface.DEFAULT_BOLD).apply {
+      goBackLabel = this
       gravity = Gravity.CENTER
       setPadding(dp(24), dp(16), dp(24), dp(16))
       background = rounded(AMBER, 20)
@@ -433,6 +445,10 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
             // tap several times before "← Go back" did anything.
             view.parent?.requestDisallowInterceptTouchEvent(true)
             view.alpha = 0.78f
+            // Instant visual confirmation: the window teardown and the Home transition take
+            // a few frames, and without this the press looked ignored until the screen
+            // finally vanished. showOnMain() puts the label back on every new block.
+            (view as? TextView)?.text = CLOSING_LABEL
             view.performClick()
             goBack()
             true
@@ -713,6 +729,8 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
   companion object {
     private const val TAG = "HabitOverlay"
     private const val AUTO_HIDE_MS = 25_000L
+    private const val GO_BACK_LABEL = "←  Go back"
+    private const val CLOSING_LABEL = "Closing..."
 
     private val BG = Color.rgb(16, 17, 20)
     private val RAISED = Color.rgb(18, 20, 23)

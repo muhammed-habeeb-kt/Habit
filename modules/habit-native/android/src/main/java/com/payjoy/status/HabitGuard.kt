@@ -679,10 +679,19 @@ object HabitGuard {
       // never flash underneath. Never Back: a blocked browser tab was overwritten with the
       // safe page and Telegram's media viewer has no history worth walking into.
       goHomeCleanly(currentService)
-      // One tap, one exit: the window is always removed (and `dismissing` always cleared)
-      // 60 ms later, whatever the Home transition is doing.
       mainHandler.removeCallbacks(hideAfterDismiss)
-      mainHandler.postDelayed(hideAfterDismiss, DISMISS_HIDE_DELAY_MS)
+      if (overlayWasTamper) {
+        // No 60 ms wait for the shield: the Settings page behind it is already animating
+        // away and the grace below is what keeps it from coming back, so the window is
+        // torn down in this same frame (removeViewImmediate) and `dismissing` cleared at
+        // once — a lingering shield frame was exactly what made the exit feel ignored.
+        hideOverlay()
+        dismissing = false
+      } else {
+        // One tap, one exit: the window is always removed (and `dismissing` always cleared)
+        // 60 ms later, whatever the Home transition is doing.
+        mainHandler.postDelayed(hideAfterDismiss, DISMISS_HIDE_DELAY_MS)
+      }
       if (overlayWasTamper) {
         // HyperOS sometimes keeps the App info page in front through the whole animation,
         // where GLOBAL_ACTION_HOME can be swallowed by the system (stay-focused rules).
