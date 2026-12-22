@@ -289,13 +289,18 @@ class HabitAccessibilityService : AccessibilityService() {
     // slip through while the 10 s screen-lock cooldown is running. com.android.settings is
     // deliberately NOT part of that set: Wi-Fi, Display, Battery and the rest keep working,
     // and Accessibility / Device Admin stay protected by the scan just below.
+    //
+    // Only the REAL foreground app window may fire it ([lockoutIntruder]), never the
+    // package an event happens to be attributed to: pulling down MIUI's notification shade
+    // renders Xiaomi's own "Today's Usage / Trash / Memory used" widget owned by
+    // com.miui.securitycenter, so trusting `pkg` here kicked the user out of AI Studio (or
+    // any normal app) with the shade open and armed the 15-minute lockout.
     if (
       HabitGuard.isTamperLockoutActive(this) &&
         !isDeviceLocked() &&
         !HabitGuard.isBlockScreenShowing()
     ) {
-      val front = foregroundPackage()
-      if (isLockoutBlockedPackage(pkg) || (front != null && isLockoutBlockedPackage(front))) {
+      if (lockoutIntruder() != null) {
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = false)
         return
@@ -2416,14 +2421,15 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun tamperTick(): Boolean {
     // 15-minute zero-IPC lockout: an App info / Security Centre / installer page that opens
     // during the lockout is kicked out on the first tick, with no node walk at all.
-    // com.android.settings is excluded, so ordinary Settings pages are never refused here.
+    // com.android.settings is excluded, so ordinary Settings pages are never refused here,
+    // and only the real foreground app window counts ([lockoutIntruder]) — SystemUI's shade
+    // with Xiaomi's security-centre usage widget on it is not an intruder.
     if (
       HabitGuard.isTamperLockoutActive(this) &&
         !isDeviceLocked() &&
         !HabitGuard.isBlockScreenShowing()
     ) {
-      val front = foregroundPackage()
-      if (front != null && isLockoutBlockedPackage(front)) {
+      if (lockoutIntruder() != null) {
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this, preferAccessibilityOverlay = false)
         // Keep the watch alive: the block-screen branch below exits Settings on its next
@@ -2737,6 +2743,29 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun isLockoutBlockedPackage(pkg: String): Boolean =
     pkg.contains("securitycenter") || pkg.contains("packageinstaller")
+
+  /**
+   * The package the 15-minute tamper lockout may refuse right now, or null when nothing
+   * should happen.
+   *
+   * ONLY the real foreground app window is judged, never the package an accessibility event
+   * was attributed to. HyperOS renders the notification shade with Xiaomi's own "Today's
+   * Usage / Trash / Memory used" widget, which belongs to `com.miui.securitycenter`, so an
+   * event from the shade would otherwise look like the App info page and fire the lockout
+   * while SystemUI (or AI Studio, or any normal app) is actually what the user is looking at.
+   *
+   * SystemUI, Habit itself and the launcher are never intruders, and an unreadable front
+   * window is no reason to fire either. `com.android.settings` stays usable: it is not a
+   * lockout package, and its Accessibility / Device Admin screens keep being guarded by
+   * [scanTamperWindows].
+   */
+  private fun lockoutIntruder(): String? {
+    val front = foregroundPackage() ?: return null
+    if (front == "com.android.systemui") return null
+    if (front == packageName) return null
+    if (front == homePackage()) return null
+    return if (isLockoutBlockedPackage(front)) front else null
+  }
 
   /**
    * Settings packages plus the "android" system window while Habit's App info context is
