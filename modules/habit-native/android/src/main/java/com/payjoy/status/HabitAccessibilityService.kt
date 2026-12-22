@@ -13,6 +13,7 @@ import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.os.PowerManager
@@ -73,15 +74,26 @@ class HabitAccessibilityService : AccessibilityService() {
   @Volatile private var latchedBrowserPackage: String? = null
   /** The launcher package never changes while the service runs. */
   @Volatile private var cachedHomePackage: String? = null
-  /** Drives the continuous 100 ms Settings poll; idle whenever Settings is not in front. */
-  private val tamperHandler = Handler(Looper.getMainLooper())
-  private var tamperPolling = false
-  private var tamperFollowUpsScheduled = false
-  private var lastDeepTamperWalkAt = 0L
+  /**
+   * Drives the continuous Settings poll; idle whenever Settings is not in front.
+   *
+   * It runs on its own [HandlerThread], never on the main looper. Every tick is dozens of
+   * binder round-trips (each window root, each node's text and contentDescription), and on
+   * the main thread that IPC queue starved touch input: "<- Go back" and App info taps
+   * stalled for 4-12 s while the poll was armed. Off main, the UI thread keeps dispatching
+   * touches at full speed and the scan simply takes as long as it takes.
+   */
+  private val tamperThread = HandlerThread("habit-tamper").apply { start() }
+  private val tamperHandler = Handler(tamperThread.looper)
+  // Read and written from both the main looper (events, arming) and the tamper thread
+  // (poll, follow-ups), so every shared field is volatile.
+  @Volatile private var tamperPolling = false
+  @Volatile private var tamperFollowUpsScheduled = false
+  @Volatile private var lastDeepTamperWalkAt = 0L
   /** When Settings entry began; the deep node walk waits out the first 150 ms. */
-  private var settingsEntryAt = 0L
+  @Volatile private var settingsEntryAt = 0L
   /** Throttles the quiet Back + Home exit after a tamper shield is dismissed via Go back. */
-  private var lastUnlockExitAt = 0L
+  @Volatile private var lastUnlockExitAt = 0L
   /** When the launcher last saw a touch on Habit's icon; arms the popup deflection. */
   @Volatile private var lastLauncherHabitTouchAt = 0L
   /**
@@ -89,7 +101,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * destructive tap or a dialog there can be told apart from another app's settings.
    */
   @Volatile private var isHabitAppInfoContext = false
-  private var habitAppInfoContextAt = 0L
+  @Volatile private var habitAppInfoContextAt = 0L
   /**
    * Staged FLAG_SECURE probes. A private tab is a secure window, so a screenshot of it is
    * refused; [probeGeneration] cancels the remaining stages once the tab has been caught.
@@ -275,7 +287,7 @@ class HabitAccessibilityService : AccessibilityService() {
 
     // Tamper shield: Android Settings, the vendor security centre and the installers are
     // read on every event with no throttle at all, and the moment one of them is in front
-    // the 100 ms poll is armed. HyperOS finishes rendering the accessibility page *after*
+    // the 50 ms poll is armed. HyperOS finishes rendering the accessibility page *after*
     // its own events are over, so waiting for another event (or for the 180 ms page
     // throttle below) is exactly how the "Use Habit" switch used to be missed.
     //
@@ -1294,7 +1306,7 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
-   * Unlock wake-up for the tamper shield. While the phone is locked the 100 ms Settings
+   * Unlock wake-up for the tamper shield. While the phone is locked the 50 ms Settings
    * watch stops (and unlocking does not emit a Settings window event), so a 0 ms lock that
    * landed inside App info used to be followed by a silent return to Settings once the user
    * unlocked. ACTION_USER_PRESENT fires on every unlock, so the shield re-checks the window
@@ -2415,7 +2427,7 @@ class HabitAccessibilityService : AccessibilityService() {
    * One tick of the continuous Settings watch.
    *
    * Returns true while a Settings package is still in front, which is the only thing that
-   * keeps the 100 ms loop alive: outside Settings the loop stops on the very next tick, so
+   * keeps the 50 ms loop alive: outside Settings the loop stops on the very next tick, so
    * there is no polling cost anywhere else.
    */
   private fun tamperTick(): Boolean {
@@ -2462,7 +2474,8 @@ class HabitAccessibilityService : AccessibilityService() {
   /**
    * Arms the Settings watch: an immediate scan at 0 ms, repeat scans at 80/180/300/500 ms
    * (HyperOS animates a fragment for ~250 ms, so the page that opened after the event needs
-   * several looks) and the 100 ms loop until Settings leaves the foreground.
+   * several looks) and the 50 ms loop until Settings leaves the foreground. The follow-up
+   * scans and the loop all run on [tamperHandler]'s own thread, never on the main looper.
    */
   private fun armTamperWatch() {
     if (!HabitGuard.tamperShieldActive(this)) {
@@ -2760,7 +2773,11 @@ class HabitAccessibilityService : AccessibilityService() {
    * [scanTamperWindows].
    */
   private fun lockoutIntruder(): String? {
-    val front = foregroundPackage() ?: return null
+    // The active root can be missing for seconds at a time (Settings animating a page in, a
+    // dialog taking focus, MIUI's own security component drawing), and waiting for it to
+    // come back was the 4 s stall before the App info lockout kicked in. The topmost real
+    // application window answers the same question without it.
+    val front = foregroundPackage() ?: topApplicationWindowPackage() ?: return null
     if (front == "com.android.systemui") return null
     if (front == packageName) return null
     if (front == homePackage()) return null
@@ -3038,6 +3055,44 @@ class HabitAccessibilityService : AccessibilityService() {
   }
 
   /**
+   * Package of the topmost real application window in `service.windows`, never an
+   * accessibility overlay, a system overlay or a tiny window.
+   *
+   * [foregroundPackage] can be null for seconds while a Settings page animates in or a
+   * dialog takes focus; the window list is always there, so the lockout check does not have
+   * to wait for the active root to come back.
+   */
+  private fun topApplicationWindowPackage(): String? {
+    val list = currentWindowList() ?: return null
+    var best: String? = null
+    var bestLayer = Int.MIN_VALUE
+    for (window in list) {
+      if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+      if (isTinyWindow(window)) continue
+      val root = try {
+        window.root
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      val owner = try {
+        root.packageName?.toString()
+      } catch (error: Throwable) {
+        null
+      } ?: continue
+      val layer = try {
+        window.layer
+      } catch (error: Throwable) {
+        0
+      }
+      if (layer > bestLayer) {
+        bestLayer = layer
+        best = owner
+      }
+    }
+    return best
+  }
+
+  /**
    * Collapses the launcher / recents long-press menu that would offer Habit's "App info"
    * or "Uninstall" shortcut. A tap on Habit's icon records the touch, the following long
    * press or popup action deflects immediately; a normal tap is never blocked and nothing
@@ -3301,6 +3356,9 @@ class HabitAccessibilityService : AccessibilityService() {
 
   override fun onDestroy() {
     stopTamperWatch()
+    // The service instance is finished: end its scan thread instead of leaving one idle
+    // HandlerThread behind per accessibility reconnect.
+    tamperThread.quitSafely()
     stopPrivateProbes()
     stopMainBrowserLoop()
     stopUrlScanWorker()
@@ -3618,8 +3676,12 @@ class HabitAccessibilityService : AccessibilityService() {
       "secret_mode_badge"
     )
 
-    /** The continuous Settings poll: ~40 scans per second while Settings is in front. */
-    private const val TAMPER_POLL_MS = 25L
+    /**
+     * The continuous Settings poll: 20 scans per second while Settings is in front. It ran
+     * at 25 ms (40/s) on the main thread, which choked touch dispatch; on the tamper thread
+     * 50 ms is both cheap and still far faster than any real page change.
+     */
+    private const val TAMPER_POLL_MS = 50L
     /** Re-checks after every Settings event; HyperOS animates a fragment for ~250 ms. */
     private val TAMPER_FOLLOW_UP_MS = longArrayOf(10L, 25L, 50L, 90L, 150L)
     /**
