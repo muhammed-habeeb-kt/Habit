@@ -98,6 +98,20 @@ function upsertReceiver(app, entry) {
   app.receiver.push(entry);
 }
 
+// Habit's own card never appears in the Android Recents screen: the app is a guard,
+// not something to swipe back to (and its card is one tap away from the tamper shield).
+// Only the single attribute is set — no other MainActivity attribute is touched.
+function excludeMainActivityFromRecents(app) {
+  const launcher = (app.activity || []).find((activity) => {
+    const name = activity.$?.['android:name'] || '';
+    return name === '.MainActivity' || name.endsWith('.MainActivity');
+  });
+  if (launcher) {
+    launcher.$['android:excludeFromRecents'] = 'true';
+  }
+  return launcher;
+}
+
 const withHabitManifest = (config) =>
   withAndroidManifest(config, (config) => {
     const manifest = config.modResults;
@@ -182,6 +196,9 @@ const withHabitManifest = (config) =>
 
     // --- application entries ----------------------------------------------
     const app = serviceEntry(manifest);
+
+    // Keep Habit off the Recents screen (attribute only; everything else stays as generated).
+    excludeMainActivityFromRecents(app);
 
     upsertService(app, {
       $: {
