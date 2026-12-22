@@ -36,6 +36,12 @@ object HabitGuard {
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
   /** At most one screen lock per 10 s: an unlocked device must never loop-lock. */
   private const val LOCK_SCREEN_COOLDOWN_MS = 10_000L
+  /**
+   * Once a tamper attempt has been seen, Android Settings and Habit's App info stay locked
+   * out for 15 minutes. Measured on the monotonic clock ([SystemClock.elapsedRealtime]), so
+   * changing the phone's date, time or time zone can neither shorten nor extend it.
+   */
+  private const val TAMPER_LOCKOUT_MS = 15L * 60L * 1_000L
   /** Grace after leaving a tamper shield so "← Go back" cannot re-trigger while Home animates. */
   private const val TAMPER_DISMISS_GRACE_MS = 450L
   private const val TAMPER_ATTEMPT_KEY = "tamper:shield"
@@ -76,6 +82,8 @@ object HabitGuard {
   @Volatile private var service: HabitAccessibilityService? = null
   @Volatile private var overlay: BlockOverlay? = null
   @Volatile private var lastTamperAt = 0L
+  /** Monotonic deadline of the Settings lockout, armed by the very first tamper attempt. */
+  @Volatile private var tamperLockoutUntilElapsed = 0L
   @Volatile private var lastLockScreenAt = 0L
   @Volatile private var postTamperGraceUntil = 0L
   /** True while the current block overlay belongs to the tamper shield. */
@@ -345,6 +353,22 @@ object HabitGuard {
   }
 
   /**
+   * True while the 15-minute Settings lockout from an earlier tamper attempt is running.
+   *
+   * The lockout only exists for as long as [tamperShieldActive] holds: once the user has
+   * legitimately unlocked Habit (Normal mode, protection off), Settings is theirs again and
+   * the deadline is cleared. The remaining time is read from the monotonic clock, so a
+   * changed phone clock cannot bypass it.
+   */
+  fun isTamperLockoutActive(context: Context): Boolean {
+    if (!tamperShieldActive(context)) {
+      tamperLockoutUntilElapsed = 0L
+      return false
+    }
+    return SystemClock.elapsedRealtime() < tamperLockoutUntilElapsed
+  }
+
+  /**
    * Entry point for the tamper shield: the Settings screen in front would let the user end
    * protection. The opaque shield is shown first, in the same frame as the verdict, so the
    * control under the user's finger is covered before anything else happens; then four
@@ -360,6 +384,10 @@ object HabitGuard {
     if (!tamperShieldActive(context)) return
     if (now - lastTamperAt < TAMPER_KICK_COOLDOWN_MS) return
     lastTamperAt = now
+    // The VERY FIRST attempt arms the 15-minute Settings / App info lockout, so the
+    // 10-second screen-lock cooldown below can never become a window for a rapid retry to
+    // slip through.
+    tamperLockoutUntilElapsed = now + TAMPER_LOCKOUT_MS
 
     val total = HabitStore.registerAttempt(context, TAMPER_ATTEMPT_KEY)
       ?: HabitStore.attemptsToday(context)
