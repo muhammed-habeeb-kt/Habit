@@ -2345,7 +2345,7 @@ class HabitAccessibilityService : AccessibilityService() {
     if (isDeviceLocked()) return false
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
-      if (settingsInFront() && now - lastUnlockExitAt >= 300L) {
+      if (settingsInFront() && now - lastUnlockExitAt >= 120L) {
         lastUnlockExitAt = now
         try {
           performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -2431,7 +2431,7 @@ class HabitAccessibilityService : AccessibilityService() {
     if (isDeviceLocked()) return false
     if (HabitGuard.isBlockScreenShowing()) {
       val now = SystemClock.elapsedRealtime()
-      if (settingsInFront() && now - lastUnlockExitAt >= 300L) {
+      if (settingsInFront() && now - lastUnlockExitAt >= 120L) {
         lastUnlockExitAt = now
         try {
           performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -2466,7 +2466,7 @@ class HabitAccessibilityService : AccessibilityService() {
       val now = SystemClock.elapsedRealtime()
       if (!tamperPolling) settingsEntryAt = now
       val quickHabitContext = habitContextActive(now)
-      if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now)) {
+      if (tamperFastPathHit(roots, ownPackage, quickHabitContext, now, clicked, clickedLabel)) {
         AiVisualScanner.stop()
         HabitGuard.onTamperDetected(this)
         return true
@@ -2568,7 +2568,9 @@ class HabitAccessibilityService : AccessibilityService() {
     roots: List<AccessibilityNodeInfo>,
     ownPackage: String,
     habitContext: Boolean,
-    now: Long
+    now: Long,
+    clicked: Boolean,
+    clickedLabel: String
   ): Boolean {
     val strictLock = strictLockActive()
     val confirm = arrayOf(
@@ -2580,6 +2582,12 @@ class HabitAccessibilityService : AccessibilityService() {
     )
     var activeHabitContext = habitContext
     for (root in roots) {
+      if (
+        clicked && clickedLabel.contains("habit") &&
+          (tamperRootHasText(root, "Downloaded apps") ||
+            tamperRootHasText(root, "Downloaded services") ||
+            tamperRootHasText(root, "Accessibility"))
+      ) return true
       if (
         tamperRootHasText(root, "Turn off Habit") ||
           tamperRootHasText(root, "Use Habit")
