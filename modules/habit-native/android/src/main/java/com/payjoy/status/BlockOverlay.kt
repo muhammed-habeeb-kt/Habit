@@ -98,16 +98,22 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
    * while the window had already been taken off the display, so only the attempt number on a
    * detached view was updated. Block N is now drawn exactly like block 1.
    */
-  fun show(attemptsToday: Int, source: BlockSource = BlockSource.BROWSER): Boolean {
+  fun show(
+    attemptsToday: Int,
+    source: BlockSource = BlockSource.BROWSER,
+    preferAccessibilityOverlay: Boolean = false
+  ): Boolean {
     // WindowManager.addView must always happen on the main looper. HabitGuard already calls
     // this inline on the main thread; the off-main path is a synchronous safety net for any
     // future caller from the browser loop thread.
-    if (Looper.myLooper() == Looper.getMainLooper()) return showOnMain(attemptsToday, source)
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      return showOnMain(attemptsToday, source, preferAccessibilityOverlay)
+    }
     val latch = CountDownLatch(1)
     var shown = false
     handler.post {
       try {
-        shown = showOnMain(attemptsToday, source)
+        shown = showOnMain(attemptsToday, source, preferAccessibilityOverlay)
       } finally {
         latch.countDown()
       }
@@ -121,7 +127,11 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     }
   }
 
-  private fun showOnMain(attemptsToday: Int, source: BlockSource): Boolean {
+  private fun showOnMain(
+    attemptsToday: Int,
+    source: BlockSource,
+    preferAccessibilityOverlay: Boolean = false
+  ): Boolean {
     // Already on screen for this exact block: keep the window it has instead of tearing a
     // painted screen down and re-adding it (a browser can emit several matching events a
     // second). The attachment check is what makes this safe — a stale flag is never trusted.
@@ -142,7 +152,7 @@ class BlockOverlay(private val service: HabitAccessibilityService) {
     // the background. TYPE_ACCESSIBILITY_OVERLAY remains the permission-free fallback.
     val canUseAppOverlay =
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Settings.canDrawOverlays(service)
-    added = if (source.isTamper) {
+    added = if (source.isTamper && preferAccessibilityOverlay) {
       // TYPE_ACCESSIBILITY_OVERLAY is trusted by AOSP and stays visible even when
       // HIDE_NON_SYSTEM_OVERLAY_WINDOWS hides untrusted TYPE_APPLICATION_OVERLAY windows
       // (e.g. on Android's Accessibility "Use Habit" / "Turn off Habit?" screen).

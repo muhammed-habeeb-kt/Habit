@@ -20,17 +20,17 @@ object HabitGuard {
   private const val TAG = "HabitGuard"
   private const val HOME_FALLBACK_DELAY_MS = 1_200L
   /**
-   * Staggered escape steps for a tamper block. Back at 0 ms closes "Turn off Habit?" /
-   * "Force stop?" dialogs before anything else; screen lock follows at 35 ms so touch input
-   * is killed before a rapid confirmation tap can land; then Home backgrounds Settings and
-   * the trailing Back/Home closes anything that reappears.
+   * Staggered escape steps for a tamper block. Screen lock at 0 ms kills touch input before
+   * a rapid Force Stop confirmation tap can land; then Back at 20 ms closes "Turn off
+   * Habit?" / "Force stop?" dialogs, Home at 55 ms backgrounds Settings, and the trailing
+   * Back/Home at 110/150 ms closes anything that reappears.
    */
   private val TAMPER_ESCAPE_STEPS: List<Pair<Long, Int>> = listOf(
-    0L to AccessibilityService.GLOBAL_ACTION_BACK,
-    35L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
-    75L to AccessibilityService.GLOBAL_ACTION_HOME,
-    130L to AccessibilityService.GLOBAL_ACTION_BACK,
-    170L to AccessibilityService.GLOBAL_ACTION_HOME
+    0L to AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
+    20L to AccessibilityService.GLOBAL_ACTION_BACK,
+    55L to AccessibilityService.GLOBAL_ACTION_HOME,
+    110L to AccessibilityService.GLOBAL_ACTION_BACK,
+    150L to AccessibilityService.GLOBAL_ACTION_HOME
   )
   /** Short guard so the 100 ms poll cannot stack kick-outs, never a reason to miss one. */
   private const val TAMPER_KICK_COOLDOWN_MS = 80L
@@ -350,7 +350,7 @@ object HabitGuard {
    * control under the user's finger is covered before anything else happens; then four
    * escape pulses close the page underneath it.
    */
-  fun onTamperDetected(context: Context) {
+  fun onTamperDetected(context: Context, preferAccessibilityOverlay: Boolean = false) {
     val now = SystemClock.elapsedRealtime()
     // Never re-kick or re-lock while the shield is already covering the screen or actively
     // dismissing, while the device is locked, or right after leaving a tamper shield.
@@ -363,10 +363,10 @@ object HabitGuard {
 
     val total = HabitStore.registerAttempt(context, TAMPER_ATTEMPT_KEY)
       ?: HabitStore.attemptsToday(context)
-    kickOutOfSettings(total)
+    kickOutOfSettings(total, preferAccessibilityOverlay)
   }
 
-  private fun kickOutOfSettings(attemptsToday: Int) {
+  private fun kickOutOfSettings(attemptsToday: Int, preferAccessibilityOverlay: Boolean = false) {
     // A covered screen must never be classified again; stop before the overlay is added.
     AiVisualScanner.onOverlayShown()
     val currentService = service ?: run {
@@ -389,7 +389,7 @@ object HabitGuard {
       // from this same frame on.
       val shown = try {
         val screen = overlay ?: BlockOverlay(currentService).also { overlay = it }
-        screen.show(attemptsToday, BlockSource.TAMPER)
+        screen.show(attemptsToday, BlockSource.TAMPER, preferAccessibilityOverlay)
       } catch (error: Throwable) {
         AiVisualScanner.noteOverlayError("tamper overlay failed: ${error.message}")
         false
@@ -400,12 +400,12 @@ object HabitGuard {
         )
       }
 
-      // SECOND: staggered Back → lock → Home → Back → Home, run unconditionally
+      // SECOND: staggered lock → Back → Home → Back → Home, run unconditionally
       // whether or not the overlay attached, so escape and lock never depend on the shield.
-      // Back at 0 ms closes "Turn off Habit?" / "Force stop?" dialogs before anything
-      // else; the lock at 35 ms (Android 9+) kills touch input before a rapid confirmation
-      // tap can land; Home at 75 ms backgrounds Settings, and the trailing Back/Home at
-      // 130/170 ms closes anything that reappears.
+      // The lock at 0 ms (Android 9+) kills touch input before a rapid Force Stop
+      // confirmation tap can land; Back at 20 ms closes "Turn off Habit?" / "Force stop?"
+      // dialogs; Home at 55 ms backgrounds Settings, and the trailing Back/Home at
+      // 110/150 ms closes anything that reappears.
       val fireStep: (Int) -> Unit = { action ->
         if (generation == tamperGeneration) {
           val liveService = service
