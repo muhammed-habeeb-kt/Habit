@@ -264,6 +264,20 @@ class HabitAccessibilityService : AccessibilityService() {
     // still sees the event instead of dropping it.
     val pkg = safeEvent.packageName?.toString() ?: foregroundPackage() ?: ""
 
+    // The App info guard bar belongs to Habit's Settings page and to nothing else. This check
+    // is a volatile read (no looper hop, no window walk), so the strip is torn down in the
+    // same event that brings the launcher, Recents or any other app forward: it can never be
+    // left painted over Home waiting for the next Settings poll.
+    if (AppInfoGuardBar.isShowing()) {
+      val home = homePackage()
+      if (
+        pkg == home ||
+          (pkg.isNotEmpty() && pkg != packageName && !isSettingsOrDialogPackage(pkg))
+      ) {
+        hideAppInfoBar()
+      }
+    }
+
     // Instant Recents-menu deflection: MIUI's launcher popup ("App info" / "Uninstall")
     // is caught the moment its Info row renders, before a tap can land on it.
     if (deflectLauncherRecentsMenu(pkg)) return
@@ -2414,7 +2428,7 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun tamperTick(): Boolean {
     if (isDeviceLocked()) {
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return false
     }
     if (HabitGuard.isBlockScreenShowing()) {
@@ -2428,16 +2442,16 @@ class HabitAccessibilityService : AccessibilityService() {
           Log.w(TAG, "Tamper unlock exit failed: ${error.message}")
         }
       }
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return false
     }
     if (!HabitGuard.tamperShieldActive(this)) {
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return false
     }
     if (!settingsInFront()) {
       // Settings left the display: the App info guard bar belongs to that page only.
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return false
     }
     scanTamperWindows(null)
@@ -2478,7 +2492,7 @@ class HabitAccessibilityService : AccessibilityService() {
     tamperHandler.removeCallbacksAndMessages(null)
     // The watch is the only thing that keeps the App info guard bar meaningful; whenever it
     // stops (shield inactive, device locked, service unbound) the bar goes with it.
-    AppInfoGuardBar.hide()
+    hideAppInfoBar()
   }
 
   private val tamperPoll = object : Runnable {
@@ -2517,7 +2531,7 @@ class HabitAccessibilityService : AccessibilityService() {
     // A real tap (event) is never ignored because of a stale lock check: right after
     // unlocking, the poll can still report locked while the tap lands on a Settings button.
     if (event == null && isDeviceLocked()) {
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return false
     }
     if (HabitGuard.isBlockScreenShowing()) {
@@ -2531,12 +2545,12 @@ class HabitAccessibilityService : AccessibilityService() {
           Log.w(TAG, "Tamper unlock exit failed: ${error.message}")
         }
       }
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return false
     }
     return try {
       if (!HabitGuard.tamperShieldActive(this)) {
-        AppInfoGuardBar.hide()
+        hideAppInfoBar()
         return false
       }
 
@@ -2551,7 +2565,7 @@ class HabitAccessibilityService : AccessibilityService() {
       val roots = settingsRoots(activeRoot)
       if (roots.isEmpty()) {
         isHabitAppInfoContext = false
-        AppInfoGuardBar.hide()
+        hideAppInfoBar()
         return false
       }
       // Any app that is not a Settings / security / installer page means the user left the
@@ -2559,7 +2573,7 @@ class HabitAccessibilityService : AccessibilityService() {
       // an unrelated app's bottom controls.
       val front = foregroundPackage()
       if (front != null && front != packageName && !isSettingsOrDialogPackage(front)) {
-        AppInfoGuardBar.hide()
+        hideAppInfoBar()
       }
       // Android's own Settings screens (Accessibility "Use Habit", "Downloaded apps",
       // "Turn off Habit?") sit under HIDE_NON_SYSTEM_OVERLAY_WINDOWS, which hides untrusted
@@ -2633,7 +2647,7 @@ class HabitAccessibilityService : AccessibilityService() {
       if (appInfoPage) {
         showAppInfoGuardBar(roots)
       } else {
-        AppInfoGuardBar.hide()
+        hideAppInfoBar()
       }
 
       for (text in texts) {
@@ -2676,7 +2690,7 @@ class HabitAccessibilityService : AccessibilityService() {
    */
   private fun showAppInfoGuardBar(roots: List<AccessibilityNodeInfo>) {
     if (!strictLockActive() || isDeviceLocked() || HabitGuard.isBlockScreenShowing()) {
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return
     }
     val now = SystemClock.elapsedRealtime()
@@ -2686,10 +2700,22 @@ class HabitAccessibilityService : AccessibilityService() {
       APP_INFO_BAR_LABELS.any { label -> tamperRootHasText(root, label) }
     }
     if (measured == null) {
-      AppInfoGuardBar.hide()
+      hideAppInfoBar()
       return
     }
     AppInfoGuardBar.show(this, appInfoBarHeightPx(measured))
+  }
+
+  /**
+   * Hides the App info guard bar and forgets the last measurement.
+   *
+   * Every hide goes through here so re-entering App info shows the bar on the first tick
+   * instead of waiting out [APP_INFO_BAR_REFRESH_MS]: the throttle only exists to stop
+   * re-measuring while the page stays open, not to delay a fresh visit.
+   */
+  private fun hideAppInfoBar() {
+    lastAppInfoBarAt = 0L
+    AppInfoGuardBar.hide()
   }
 
   /** Bottom strip height in pixels, measured from the real destructive button node. */
@@ -2732,7 +2758,7 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun rootHasFatalTamperText(root: AccessibilityNodeInfo): Boolean =
     TAMPER_ACCESSIBILITY_TRIGGERS.any { needle -> tamperRootHasText(root, needle) } ||
       TAMPER_DEVICE_ADMIN_TRIGGERS.any { needle -> tamperRootHasText(root, needle) } ||
-      TAMPER_CONFIRM_TEXT.any { needle -> tamperRootHasText(root, needle) }
+      TAMPER_CONFIRM_TEXT.any { needle -> tamperRootHasExactText(root, needle) }
 
   /** Same test on an already-collected window text (lowercased). */
   private fun tamperTextIsFatal(text: String): Boolean =
@@ -2759,6 +2785,63 @@ class HabitAccessibilityService : AccessibilityService() {
       null
     }
     return !hits.isNullOrEmpty()
+  }
+
+  /**
+   * Literal string test on the nodes' own text, for wording where punctuation matters.
+   *
+   * `findAccessibilityNodeInfosByText` silently drops punctuation from the needle, so
+   * `"force stop?"` matched the plain `Force stop` button of Habit's own App info page (and
+   * `"clear cache?"` its `Clear cache` row). That made a page which must stay open look like
+   * a confirmation dialog and fired the full-screen shield, which is also why the guard bar
+   * appeared late: the fatal check won before the bar could be shown. Reading `text` /
+   * `contentDescription` literally keeps the question mark meaningful, so the dialog is
+   * recognised only when it is really on screen.
+   */
+  private fun tamperRootHasExactText(root: AccessibilityNodeInfo, needle: String): Boolean {
+    if (needle.isEmpty()) return false
+    return tamperRootHasExactTextIn(
+      root,
+      needle.lowercase(),
+      0,
+      intArrayOf(TAMPER_EXACT_NODE_BUDGET)
+    )
+  }
+
+  private fun tamperRootHasExactTextIn(
+    node: AccessibilityNodeInfo?,
+    wanted: String,
+    depth: Int,
+    budget: IntArray
+  ): Boolean {
+    if (node == null || budget[0] <= 0 || depth > TAMPER_MAX_DEPTH) return false
+    budget[0] -= 1
+    val label = try {
+      val text = node.text?.toString()
+      val description = node.contentDescription?.toString()
+      when {
+        !text.isNullOrEmpty() && !description.isNullOrEmpty() -> "$text $description"
+        !text.isNullOrEmpty() -> text
+        else -> description ?: ""
+      }
+    } catch (error: Throwable) {
+      ""
+    }
+    if (label.isNotEmpty() && label.lowercase().contains(wanted)) return true
+    val childCount = try {
+      node.childCount
+    } catch (error: Throwable) {
+      0
+    }
+    for (index in 0 until childCount) {
+      val child = try {
+        node.getChild(index)
+      } catch (error: Throwable) {
+        null
+      }
+      if (tamperRootHasExactTextIn(child, wanted, depth + 1, budget)) return true
+    }
+    return false
   }
 
   /**
@@ -2815,8 +2898,10 @@ class HabitAccessibilityService : AccessibilityService() {
         showAppInfoGuardBar(listOf(root))
       }
       if (!activeHabitContext) continue
+      // Confirmation wording is matched literally: the fuzzy list search ignores the "?"
+      // in "Force stop?" and would treat Habit's own Force stop button as its dialog.
       for (needle in confirm) {
-        if (tamperRootHasText(root, needle)) return true
+        if (tamperRootHasExactText(root, needle)) return true
       }
     }
     return false
@@ -3340,7 +3425,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onUnbind(intent: Intent?): Boolean {
     stopTamperWatch()
     // The guard bar is a window owned by this service: it must never outlive the connection.
-    AppInfoGuardBar.hide()
+    hideAppInfoBar()
     stopPrivateProbes()
     stopMainBrowserLoop()
     stopUrlScanWorker()
@@ -3354,7 +3439,7 @@ class HabitAccessibilityService : AccessibilityService() {
   override fun onDestroy() {
     stopTamperWatch()
     // A finished service owns no overlay: drop the App info guard bar with the rest.
-    AppInfoGuardBar.hide()
+    hideAppInfoBar()
     // The service instance is finished: end its scan thread instead of leaving one idle
     // HandlerThread behind per accessibility reconnect.
     tamperThread.quitSafely()
@@ -3691,6 +3776,11 @@ class HabitAccessibilityService : AccessibilityService() {
     private const val HABIT_CONTEXT_TTL_MS = 15_000L
     /** Runaway guard for the deep Settings walk: every node, not a page-sized budget. */
     private const val TAMPER_NODE_BUDGET = 2_500
+    /**
+     * Runaway guard for the literal-wording walk. Smaller than the deep walk because it runs
+     * on the fast path: a dialog is a handful of nodes, so 800 is already generous.
+     */
+    private const val TAMPER_EXACT_NODE_BUDGET = 800
     /** Minimum gap between deep walks while the 35 ms poll runs (events always walk). */
     private const val TAMPER_DEEP_WALK_INTERVAL_MS = 250L
     /** The first 150 ms of Settings entry stay on the <3 ms fast path unless clicked. */
