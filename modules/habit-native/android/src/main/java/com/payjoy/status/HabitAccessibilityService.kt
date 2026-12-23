@@ -264,18 +264,22 @@ class HabitAccessibilityService : AccessibilityService() {
     // still sees the event instead of dropping it.
     val pkg = safeEvent.packageName?.toString() ?: foregroundPackage() ?: ""
 
-    // The App info guard bar belongs to Habit's Settings page and to nothing else. This check
-    // is a volatile read (no looper hop, no window walk), so the strip is torn down in the
-    // same event that brings the launcher, Recents or any other app forward: it can never be
-    // left painted over Home waiting for the next Settings poll.
-    if (AppInfoGuardBar.isShowing()) {
-      val home = homePackage()
-      if (
-        pkg == home ||
-          (pkg.isNotEmpty() && pkg != packageName && !isSettingsOrDialogPackage(pkg))
-      ) {
-        hideAppInfoBar()
-      }
+    // The App info guard bar belongs to Habit's Settings page and to nothing else, but it must
+    // not blink while that page is open: SystemUI republishes the status bar (clock, KB/s
+    // meter, Dynamic Island) and MIUI's screen recorder republishes its floating timer once a
+    // second, and every one of those events names a package that is not Settings. A transient
+    // overlay sits *on top of* the page, so it says nothing about the user leaving: only a real
+    // non-Settings app in front — both as the event package and as the live front window —
+    // tears the strip down. This is a volatile read plus two package checks, no looper hop and
+    // no window walk, so leaving App info still hides it at 0 ms.
+    if (
+      AppInfoGuardBar.isShowing() &&
+        pkg.isNotEmpty() &&
+        !isTransientOverlay(pkg) &&
+        !isSettingsOrDialogPackage(pkg) &&
+        foregroundPackage()?.let { !isTransientOverlay(it) && !isSettingsOrDialogPackage(it) } == true
+    ) {
+      hideAppInfoBar()
     }
 
     // Instant Recents-menu deflection: MIUI's launcher popup ("App info" / "Uninstall")
@@ -2571,8 +2575,14 @@ class HabitAccessibilityService : AccessibilityService() {
       // Any app that is not a Settings / security / installer page means the user left the
       // App info screen (Home, Habit itself, a browser …): the bar must never sit on top of
       // an unrelated app's bottom controls.
+      // A transient overlay (SystemUI's status bar, MIUI's recorder timer) can be the active
+      // root while Habit's App info page is still the page underneath, so it is not evidence
+      // that the user left and must never take the bar down for one frame.
       val front = foregroundPackage()
-      if (front != null && front != packageName && !isSettingsOrDialogPackage(front)) {
+      if (
+        front != null && front != packageName &&
+        !isTransientOverlay(front) && !isSettingsOrDialogPackage(front)
+      ) {
         hideAppInfoBar()
       }
       // Android's own Settings screens (Accessibility "Use Habit", "Downloaded apps",
@@ -2646,7 +2656,16 @@ class HabitAccessibilityService : AccessibilityService() {
         texts.none { text -> tamperTextIsFatal(text) }
       if (appInfoPage) {
         showAppInfoGuardBar(roots)
-      } else {
+      } else if (
+        !mentionsHabit && !habitContext &&
+          texts.any { text ->
+            text.contains("app info") || text.contains("advanced settings")
+          }
+      ) {
+        // Only a page that clearly belongs to another app takes the bar down here. The fast
+        // path has already shown it for Habit's page, and a fatal dialog has already hidden
+        // it inside HabitGuard.kickOutOfSettings, so a plain "not this page" verdict must not
+        // hide it again: that race is what made the bar blink while App info stayed open.
         hideAppInfoBar()
       }
 
@@ -2751,7 +2770,11 @@ class HabitAccessibilityService : AccessibilityService() {
     if (top <= 0) return fallback
     val max = (screenHeight * 0.20f).toInt().coerceAtLeast(1)
     val min = (64 * density).toInt().coerceAtMost(max)
-    return (screenHeight - top + (28 * density).toInt()).coerceIn(min, max)
+    // 36 dp of cushion above the destructive row, hard-capped at 16 % of the display, so the
+    // round icons that sit above Force stop / Uninstall / Clear cache are fully covered while
+    // Notifications, Clear defaults and the ⋮ menu stay reachable.
+    val cushion = minOf((36 * density).toInt(), (screenHeight * 0.16f).toInt())
+    return (screenHeight - top + cushion).coerceIn(min, max)
   }
 
   /** True when a Settings window shows a string that must still kick the user out. */
