@@ -2703,8 +2703,8 @@ class HabitAccessibilityService : AccessibilityService() {
   /**
    * Chooses the opaque bar height from the live bounds of the destructive button and shows
    * the bar. It measures the top of the Force stop / Clear data / Uninstall node and covers
-   * everything from there to the bottom of the screen (plus a 28 dp cushion), clamped to
-   * 64 dp .. 20 % of the display so a missing or odd node can never leave a gap over the
+   * everything from there to the bottom of the screen (plus a 36 dp cushion), clamped to
+   * 92 dp .. 16 % of the display so a missing or odd node can never leave a gap over the
    * buttons or cover the whole page.
    */
   private fun showAppInfoGuardBar(roots: List<AccessibilityNodeInfo>) {
@@ -2719,7 +2719,11 @@ class HabitAccessibilityService : AccessibilityService() {
       APP_INFO_BAR_LABELS.any { label -> tamperRootHasText(root, label) }
     }
     if (measured == null) {
-      hideAppInfoBar()
+      // A measurement that comes back empty while the bar is already up is a transient
+      // (a window mid-repaint, a recorder tick): hiding here is exactly what made the bar
+      // flicker. It is only taken down when the user leaves App info, on a fatal dialog
+      // (inside HabitGuard.kickOutOfSettings) or when another app's App info opens.
+      if (!AppInfoGuardBar.isShowing()) hideAppInfoBar()
       return
     }
     AppInfoGuardBar.show(this, appInfoBarHeightPx(measured))
@@ -2742,7 +2746,11 @@ class HabitAccessibilityService : AccessibilityService() {
     val metrics = resources.displayMetrics
     val density = metrics.density
     val screenHeight = metrics.heightPixels
-    val fallback = (screenHeight * 0.11f).toInt().coerceAtLeast(1)
+    // Clean bounds for every return: at least 92 dp so the round icons above the labels are
+    // covered as well, never more than 16 % of the display so the page above stays usable.
+    val max = (screenHeight * 0.16f).toInt().coerceAtLeast(1)
+    val min = (92 * density).toInt().coerceAtMost(max)
+    val fallback = (screenHeight * 0.11f).toInt().coerceIn(min, max)
     var top = -1
     for (label in APP_INFO_BAR_LABELS) {
       val nodes = try {
@@ -2768,12 +2776,10 @@ class HabitAccessibilityService : AccessibilityService() {
       }
     }
     if (top <= 0) return fallback
-    val max = (screenHeight * 0.20f).toInt().coerceAtLeast(1)
-    val min = (64 * density).toInt().coerceAtMost(max)
-    // 36 dp of cushion above the destructive row, hard-capped at 16 % of the display, so the
-    // round icons that sit above Force stop / Uninstall / Clear cache are fully covered while
-    // Notifications, Clear defaults and the ⋮ menu stay reachable.
-    val cushion = minOf((36 * density).toInt(), (screenHeight * 0.16f).toInt())
+    // 36 dp of cushion above the destructive row, so the round icons that sit above Force
+    // stop / Uninstall / Clear cache are fully covered while Notifications, Clear defaults
+    // and the ⋮ menu stay reachable.
+    val cushion = minOf((36 * density).toInt(), max)
     return (screenHeight - top + cushion).coerceIn(min, max)
   }
 
@@ -2781,7 +2787,7 @@ class HabitAccessibilityService : AccessibilityService() {
   private fun rootHasFatalTamperText(root: AccessibilityNodeInfo): Boolean =
     TAMPER_ACCESSIBILITY_TRIGGERS.any { needle -> tamperRootHasText(root, needle) } ||
       TAMPER_DEVICE_ADMIN_TRIGGERS.any { needle -> tamperRootHasText(root, needle) } ||
-      TAMPER_CONFIRM_TEXT.any { needle -> tamperRootHasExactText(root, needle) }
+      tamperRootContainsAnyExact(root, TAMPER_CONFIRM_TEXT)
 
   /** Same test on an already-collected window text (lowercased). */
   private fun tamperTextIsFatal(text: String): Boolean =
@@ -2820,20 +2826,27 @@ class HabitAccessibilityService : AccessibilityService() {
    * appeared late: the fatal check won before the bar could be shown. Reading `text` /
    * `contentDescription` literally keeps the question mark meaningful, so the dialog is
    * recognised only when it is really on screen.
+   *
+   * ONE walk answers every needle. Asking per needle meant 22 full recursive walks over
+   * Binder IPC on each poll, which is what made the shield land ~1.5 s late (and several
+   * seconds late while MIUI's screen recorder kept republishing events): now the fast path
+   * costs a single ~60-call pass instead of ~1 300 calls.
    */
-  private fun tamperRootHasExactText(root: AccessibilityNodeInfo, needle: String): Boolean {
-    if (needle.isEmpty()) return false
-    return tamperRootHasExactTextIn(
-      root,
-      needle.lowercase(),
-      0,
-      intArrayOf(TAMPER_EXACT_NODE_BUDGET)
-    )
+  private fun tamperRootContainsAnyExact(
+    root: AccessibilityNodeInfo,
+    needles: Collection<String>
+  ): Boolean {
+    val wanted = ArrayList<String>(needles.size)
+    for (needle in needles) {
+      if (needle.isNotEmpty()) wanted.add(needle.lowercase())
+    }
+    if (wanted.isEmpty()) return false
+    return tamperRootExactIn(root, wanted, 0, intArrayOf(TAMPER_EXACT_NODE_BUDGET))
   }
 
-  private fun tamperRootHasExactTextIn(
+  private fun tamperRootExactIn(
     node: AccessibilityNodeInfo?,
-    wanted: String,
+    wanted: List<String>,
     depth: Int,
     budget: IntArray
   ): Boolean {
@@ -2850,7 +2863,12 @@ class HabitAccessibilityService : AccessibilityService() {
     } catch (error: Throwable) {
       ""
     }
-    if (label.isNotEmpty() && label.lowercase().contains(wanted)) return true
+    if (label.isNotEmpty()) {
+      val lower = label.lowercase()
+      for (needle in wanted) {
+        if (lower.contains(needle)) return true
+      }
+    }
     val childCount = try {
       node.childCount
     } catch (error: Throwable) {
@@ -2862,7 +2880,7 @@ class HabitAccessibilityService : AccessibilityService() {
       } catch (error: Throwable) {
         null
       }
-      if (tamperRootHasExactTextIn(child, wanted, depth + 1, budget)) return true
+      if (tamperRootExactIn(child, wanted, depth + 1, budget)) return true
     }
     return false
   }
@@ -2922,10 +2940,9 @@ class HabitAccessibilityService : AccessibilityService() {
       }
       if (!activeHabitContext) continue
       // Confirmation wording is matched literally: the fuzzy list search ignores the "?"
-      // in "Force stop?" and would treat Habit's own Force stop button as its dialog.
-      for (needle in confirm) {
-        if (tamperRootHasExactText(root, needle)) return true
-      }
+      // in "Force stop?" and would treat Habit's own Force stop button as its dialog. All
+      // needles are answered by one walk, so this stays a handful of IPC calls.
+      if (tamperRootContainsAnyExact(root, confirm)) return true
     }
     return false
   }
