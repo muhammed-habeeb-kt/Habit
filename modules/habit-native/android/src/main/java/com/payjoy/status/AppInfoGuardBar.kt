@@ -137,14 +137,17 @@ object AppInfoGuardBar {
     existing.setBackgroundColor(backgroundFor(night))
     val params = shownParams ?: return false
     if (shownHeightPx != heightPx) {
-      val updated = WindowManager.LayoutParams(params).apply { height = heightPx }
+      // The live params object is mutated in place (and restored if the window manager
+      // refuses), so the resize needs no second WindowManager.LayoutParams instance.
+      val previousHeight = params.height
+      params.height = heightPx
       try {
-        wm.updateViewLayout(existing, updated)
+        wm.updateViewLayout(existing, params)
       } catch (error: Throwable) {
+        params.height = previousHeight
         Log.w(TAG, "Could not resize the App info guard bar: ${error.message}")
         return false
       }
-      shownParams = updated
     }
     shownHeightPx = heightPx
     shownNight = night

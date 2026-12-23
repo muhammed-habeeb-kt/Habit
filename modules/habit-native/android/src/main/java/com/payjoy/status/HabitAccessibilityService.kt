@@ -2900,7 +2900,7 @@ class HabitAccessibilityService : AccessibilityService() {
     clickedLabel: String
   ): Boolean {
     val strictLock = strictLockActive()
-    val confirm = arrayOf(
+    val confirm = listOf(
       "Force stop?",
       "If you force stop",
       "Clear all data?",
