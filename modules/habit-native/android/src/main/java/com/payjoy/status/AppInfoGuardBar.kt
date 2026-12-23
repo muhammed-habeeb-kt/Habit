@@ -41,25 +41,49 @@ object AppInfoGuardBar {
   private var shownNight = false
 
   /**
+   * Cheap, thread-safe answer to "is the bar on screen right now?" — no looper hop, no
+   * window-list call, so a caller on the accessibility thread can hide it in microseconds.
+   */
+  @Volatile private var showing = false
+
+  /**
+   * Monotonic token that makes a queued [show] stale the moment a later [hide] is requested
+   * (and vice versa). Without it a queued show could land after the user already left App
+   * info and leave an opaque black strip painted over Home forever.
+   */
+  @Volatile private var barGeneration = 0
+
+  /** True while the bar is attached to the display. Safe to call from any thread. */
+  fun isShowing(): Boolean = showing
+
+  /**
    * Covers the bottom [barHeightPx] of the display. Always runs on the main looper; a repeat
    * call with the same height and the same night mode is a no-op, so a per-second re-check
    * cannot make the window flicker.
    */
   fun show(service: AccessibilityService, barHeightPx: Int) {
     val height = if (barHeightPx > 0) barHeightPx else 1
+    val gen = ++barGeneration
     if (Looper.myLooper() == Looper.getMainLooper()) {
       showOnMain(service, height)
     } else {
-      handler.post { showOnMain(service, height) }
+      handler.post {
+        if (gen != barGeneration) return@post
+        showOnMain(service, height)
+      }
     }
   }
 
   /** Idempotent: whatever state the window was in, nothing is left attached afterwards. */
   fun hide() {
+    val gen = ++barGeneration
     if (Looper.myLooper() == Looper.getMainLooper()) {
       hideOnMain()
     } else {
-      handler.post { hideOnMain() }
+      handler.post {
+        if (gen != barGeneration) return@post
+        hideOnMain()
+      }
     }
   }
 
@@ -88,6 +112,7 @@ object AppInfoGuardBar {
     bar = view
     windowManager = wm
     added = true
+    showing = true
     shownHeightPx = heightPx
     shownNight = night
   }
@@ -142,6 +167,7 @@ object AppInfoGuardBar {
       }
     }
     added = false
+    showing = false
     shownHeightPx = -1
     windowManager = null
   }
