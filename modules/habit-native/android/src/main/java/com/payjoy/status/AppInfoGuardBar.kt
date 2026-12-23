@@ -40,6 +40,9 @@ object AppInfoGuardBar {
   private var shownHeightPx = -1
   private var shownNight = false
 
+  /** The live window params of the attached bar, so a resize is a patch, not a re-add. */
+  private var shownParams: WindowManager.LayoutParams? = null
+
   /**
    * Cheap, thread-safe answer to "is the bar on screen right now?" — no looper hop, no
    * window-list call, so a caller on the accessibility thread can hide it in microseconds.
@@ -89,14 +92,16 @@ object AppInfoGuardBar {
 
   private fun showOnMain(service: AccessibilityService, heightPx: Int) {
     val night = isNight(service)
-    if (added && shownHeightPx == heightPx && shownNight == night && bar?.isAttachedToWindow == true) {
-      return
-    }
+    // An attached bar is patched in place. Tearing it down and adding it again is a visible
+    // frame of bare Settings, and the height is corrected from the fallback value to the
+    // measured button row a moment after App info opens — so that teardown blinked every time.
+    if (patchInPlace(heightPx, night)) return
     hideOnMain()
     val wm = service.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
     val view = barView(service, night)
     val windowType = preferredWindowType(service)
-    if (!addView(wm, view, heightPx, windowType)) {
+    var params = addView(wm, view, heightPx, windowType)
+    if (params == null) {
       // The other type is the only fallback: an accessibility overlay needs no permission,
       // TYPE_APPLICATION_OVERLAY is what HyperOS keeps above Settings when it is granted.
       val fallback = if (windowType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) {
@@ -104,17 +109,46 @@ object AppInfoGuardBar {
       } else {
         WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
       }
-      if (!addView(wm, view, heightPx, fallback)) {
+      params = addView(wm, view, heightPx, fallback)
+      if (params == null) {
         Log.w(TAG, "Could not show the App info guard bar: both window types were refused")
         return
       }
     }
     bar = view
     windowManager = wm
+    shownParams = params
     added = true
     showing = true
     shownHeightPx = heightPx
     shownNight = night
+  }
+
+  /**
+   * Recolours / resizes the bar already on screen without touching the window (no remove, no
+   * add, so no blink). Returns true when the bar is attached with the requested height and
+   * colour; false means the caller must do the full hide + add.
+   */
+  private fun patchInPlace(heightPx: Int, night: Boolean): Boolean {
+    val existing = bar ?: return false
+    val wm = windowManager ?: return false
+    if (!added || !existing.isAttachedToWindow) return false
+    if (shownHeightPx == heightPx && shownNight == night) return true
+    existing.setBackgroundColor(backgroundFor(night))
+    val params = shownParams ?: return false
+    if (shownHeightPx != heightPx) {
+      val updated = WindowManager.LayoutParams(params).apply { height = heightPx }
+      try {
+        wm.updateViewLayout(existing, updated)
+      } catch (error: Throwable) {
+        Log.w(TAG, "Could not resize the App info guard bar: ${error.message}")
+        return false
+      }
+      shownParams = updated
+    }
+    shownHeightPx = heightPx
+    shownNight = night
+    return true
   }
 
   private fun addView(
@@ -122,10 +156,10 @@ object AppInfoGuardBar {
     view: View,
     heightPx: Int,
     windowType: Int
-  ): Boolean {
+  ): WindowManager.LayoutParams? {
     if (windowType == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
-      if (!Settings.canDrawOverlays(view.context)) return false
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+      if (!Settings.canDrawOverlays(view.context)) return null
     }
     val params = WindowManager.LayoutParams(
       WindowManager.LayoutParams.MATCH_PARENT,
@@ -147,10 +181,10 @@ object AppInfoGuardBar {
     return try {
       view.visibility = View.VISIBLE
       windowManager.addView(view, params)
-      true
+      params
     } catch (error: Throwable) {
       Log.w(TAG, "window type $windowType refused: ${error.message}")
-      false
+      null
     }
   }
 
@@ -169,6 +203,7 @@ object AppInfoGuardBar {
     added = false
     showing = false
     shownHeightPx = -1
+    shownParams = null
     windowManager = null
   }
 
